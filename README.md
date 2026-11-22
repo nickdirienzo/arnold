@@ -142,7 +142,15 @@ cp state/dev.arnold.slack.plist ~/Library/LaunchAgents/dev.arnold.slack.plist
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.arnold.slack.plist
 ```
 
-The LaunchAgent runs the binary directly. Tokens remain in the owner-only `.env` file; they are not embedded in the plist. Run it as the intended service account, whose OS identity authenticates Paddock calls. Stop supervision with `launchctl bootout gui/$(id -u)/dev.arnold.slack`. Rotate local logs as appropriate.
+The LaunchAgent runs the binary directly. Tokens remain in the owner-only `.env` file; they are not embedded in the plist. Run it as the intended service account, whose OS identity authenticates Paddock calls. Stop supervision with `launchctl bootout gui/$(id -u)/dev.arnold.slack`.
+
+### Logs
+
+The rendered LaunchAgent passes `--log-dir <directory>/state`. Arnold then manages `state/stdout.log` (structured service log) and `state/stderr.log` (fatal errors and Go panic traces) itself: each active file is capped at 100 MiB and rotated to `.1`, `.2` and `.3`, with the oldest dropped, so each stream retains at most 400 MiB. Files are created or tightened to mode `0600` and a newly created log directory is `0700`.
+
+launchd opens `StandardOutPath`/`StandardErrorPath` once before exec and the process keeps those descriptors, so renaming the files externally (for example with `newsyslog`) would not free space. Arnold instead rotates in-process and re-points descriptors 1 and 2 at the new active file with `dup2` on startup and after every rotation. The plist still names the same files so output written before logging is configured is kept; at each start an oversized active file is rotated, and any active file or archive over the cap (for example one left by an earlier install) is trimmed to its newest 100 MiB, beginning at a line boundary after a truncation marker. Do not add external rotation for these files. Without `--log-dir`, `arnold run` writes to stdout/stderr as before.
+
+Existing installs must re-render and reinstall the plist to gain `--log-dir`; the previous plist leaves `stdout.log` unbounded.
 
 ## Upgrade from the Node implementation
 

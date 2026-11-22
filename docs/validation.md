@@ -47,6 +47,8 @@ bin/arnold launchd --directory "$PWD" > state/dev.arnold.slack.plist
 plutil -lint state/dev.arnold.slack.plist
 ```
 
+Check that the rendered plist passes `--log-dir` with the absolute `state` directory and that `StandardOutPath`/`StandardErrorPath` name `state/stdout.log` and `state/stderr.log`. `go test ./internal/logfile ./cmd/arnold` covers the 100 MiB × 3-archive rotation, `0600` permissions, rotation of an oversized inherited file on start, and re-pointing of inherited descriptors on every rotation.
+
 The binary is built with `CGO_ENABLED=0` and `-trimpath`. A live Node-to-Go handoff retained the existing routing, receipts, cursors, streams and reaction state, and the executable reconnected to Slack through launchd. SQLite is pure Go. The LaunchAgent invokes the executable directly and loads tokens from the local environment file.
 
 ## Live acceptance
