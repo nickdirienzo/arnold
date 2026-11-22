@@ -22,6 +22,8 @@ type Agent struct {
 	reactionRetry    time.Time
 	reactionWG       sync.WaitGroup
 	accessWake       chan struct{}
+	clock            func() time.Time
+	outageLogged     int
 }
 
 type threadContextError struct{ err error }
@@ -405,6 +407,8 @@ func (a *Agent) Poll(ctx context.Context) error {
 	if e != nil {
 		return e
 	}
+	var failures, showFailures []outputFailure
+	failed := map[string]bool{}
 	for _, ref := range tasks {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -415,7 +419,7 @@ func (a *Agent) Poll(ctx context.Context) error {
 		}
 		detail, showErr := a.Paddock.Show(ctx, ref.Task)
 		if showErr != nil {
-			a.logError("Status deferred for "+ref.Task, showErr)
+			showFailures = append(showFailures, outputFailure{task: ref.Task, err: showErr})
 		} else {
 			access := "clear"
 			if detail.Blocked {
@@ -458,26 +462,23 @@ func (a *Agent) Poll(ctx context.Context) error {
 			recipient.UserID = a.Config.Automation.RecipientUserID
 		}
 		err := RelayOutput(ctx, ref.Task, channel, thread, a.Paddock, a.Slack, a.Store, recipient)
-		marker := "output-error:" + ref.Task
 		if err == nil {
-			if e = a.Store.Observed(marker, "clear"); e != nil {
+			if e = a.outputSucceeded(ref.Task); e != nil {
 				return e
 			}
 			continue
 		}
-		a.logError("Output delivery deferred for "+ref.Task, err)
-		reported, e := a.Store.Status(marker)
-		if e != nil {
-			return e
+		if failed[ref.Task] {
+			continue
 		}
-		if reported != "reported" {
-			text := fmt.Sprintf("Arnold could not read or deliver output from Paddock task `%s`. The saved cursor is retained. An operator should inspect the task and local logs; Arnold will not reset or replay its history.", ref.Task)
-			if e = a.Slack.Post(ctx, channel, thread, text, Hash(marker)); e != nil {
-				a.logError("Output notice deferred", e)
-			} else if e = a.Store.Observed(marker, "reported"); e != nil {
-				return e
-			}
-		}
+		failed[ref.Task] = true
+		failures = append(failures, outputFailure{task: ref.Task, channel: channel, thread: thread, err: err})
+	}
+	a.logStatusFailures(showFailures)
+	// Notices are decided only after every task was attempted, so a shared
+	// Paddock/OpenShell outage is recognised before any thread is notified.
+	if e = a.handleOutputFailures(ctx, failures); e != nil {
+		return e
 	}
 	return a.syncReactions(ctx)
 }
