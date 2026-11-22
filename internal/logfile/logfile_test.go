@@ -204,9 +204,15 @@ func TestOversizedWriteIsTruncatedToCap(t *testing.T) {
 }
 
 func TestFailedRotationTruncatesInsteadOfGrowing(t *testing.T) {
-	dir := t.TempDir()
+	// A long directory makes the failure's error text (which includes the
+	// path) longer than the cap, as with macOS temporary directories.
+	dir := filepath.Join(t.TempDir(), strings.Repeat("d", 200))
+	if e := os.Mkdir(dir, 0o700); e != nil {
+		t.Fatal(e)
+	}
 	path := filepath.Join(dir, "stdout.log")
-	l, e := Open(path, Options{MaxBytes: 200, Archives: 1})
+	const max = 200
+	l, e := Open(path, Options{MaxBytes: max, Archives: 1})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -220,10 +226,17 @@ func TestFailedRotationTruncatesInsteadOfGrowing(t *testing.T) {
 	}
 	fmt.Fprintln(l, "level=ERROR msg=last")
 	got := read(t, path)
-	if int64(len(got)) > 200 {
+	if len(got) > max {
 		t.Fatalf("active log grew to %d bytes after rotation failure", len(got))
 	}
-	if !strings.Contains(got, "log rotation failed") || !strings.HasSuffix(got, "level=ERROR msg=last\n") {
+	if !strings.HasPrefix(got, "arnold: log rotation failed") || !strings.HasSuffix(got, "\nlevel=ERROR msg=last\n") {
 		t.Fatalf("failure marker or newest error missing: %q", got)
+	}
+
+	// A record that nearly fills the cap is kept whole; the marker gives way.
+	record := strings.Repeat("e", max-10) + "\n"
+	l.Write([]byte(record))
+	if got := read(t, path); len(got) > max || !strings.HasSuffix(got, record) {
+		t.Fatalf("near-cap record not retained intact (%d bytes): %q", len(got), got)
 	}
 }

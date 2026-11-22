@@ -157,7 +157,7 @@ func (l *File) rotate() error {
 	return l.openActive()
 }
 
-// markerReserve is the space kept for the truncation marker in a trimmed archive.
+// markerReserve bounds a truncation or rotation-failure marker line.
 const markerReserve = 128
 
 // boundArchive trims an archive larger than the cap to its newest bytes,
@@ -233,10 +233,22 @@ func trimToNewest(path string, size, maxBytes int64) (err error) {
 	return os.Rename(tmp.Name(), path)
 }
 
+// fitLine returns s as a newline-terminated line of at most room bytes, cut
+// short if necessary, or "" when there is no room for any text.
+func fitLine(s string, room int64) string {
+	if room < 2 {
+		return ""
+	}
+	if int64(len(s))+1 > room {
+		s = s[:room-1]
+	}
+	return s + "\n"
+}
+
 // Write appends p, rotating first when the active file would exceed the cap.
 // A single write larger than the cap is truncated to it. If rotation fails the
 // active file is truncated rather than allowed to grow without bound, and a
-// marker line records the failure.
+// marker line records the failure in whatever space the record leaves.
 func (l *File) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -253,11 +265,10 @@ func (l *File) Write(p []byte) (int, error) {
 			if te := l.f.Truncate(0); te != nil {
 				return 0, fmt.Errorf("log rotation failed (%v) and truncation failed: %w", e, te)
 			}
-			marker := fmt.Sprintf("arnold: log rotation failed, active log truncated: %v\n", e)
-			l.f.WriteString(marker)
-			if int64(len(marker)+len(p)) > l.maxBytes {
-				p = p[:max(0, l.maxBytes-int64(len(marker)))]
-			}
+			// The record being written takes priority over the marker, whose
+			// error text (with its path) can be arbitrarily long.
+			marker := fmt.Sprintf("arnold: log rotation failed, active log truncated: %v", e)
+			l.f.WriteString(fitLine(marker, min(markerReserve, l.maxBytes-int64(len(p)))))
 		}
 	}
 	if _, e := l.f.Write(p); e != nil {
