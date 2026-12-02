@@ -210,6 +210,17 @@ func (s *Store) ImageDelivered(task, fileID string) (bool, error) {
 	err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM task_images WHERE task=? AND file_id=?)", task, fileID).Scan(&exists)
 	return exists, err
 }
+
+// Cancel discards a revoked request without activating its thread or posting a notice.
+func (s *Store) Cancel(id string) error {
+	return s.tx(func(tx *sql.Tx) error {
+		if _, err := tx.Exec("UPDATE message_reactions SET state=CASE WHEN state='active' THEN 'remove' ELSE 'done' END WHERE receipt=? AND state IN ('add','active')", id); err != nil {
+			return err
+		}
+		_, err := tx.Exec("UPDATE receipts SET phase='done',payload=NULL,notice=NULL WHERE id=? AND phase='pending'", id)
+		return err
+	})
+}
 func (s *Store) Finish(id, notice string) error {
 	_, e := s.db.Exec("UPDATE receipts SET phase='accepted',payload=NULL,notice=? WHERE id=?", notice, id)
 	return e

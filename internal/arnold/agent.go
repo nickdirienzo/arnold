@@ -36,6 +36,10 @@ func (a *Agent) logError(message string, e error) {
 		a.Log.Error(message, "error", e)
 	}
 }
+func humanEvent(e Event) bool {
+	return e.BotID == "" && e.AppID == "" && e.Subtype != "bot_message" && e.User != ""
+}
+
 func (a *Agent) Receive(body Envelope) (string, error) {
 	e := body.Event
 	route := a.Config.ChannelRoute(e.Channel)
@@ -48,7 +52,12 @@ func (a *Agent) Receive(body Envelope) (string, error) {
 	}
 	key := body.TeamID + ":" + e.Channel + ":" + thread
 	mention := strings.Contains(e.Text, "<@"+a.BotUserID+">")
-	human := e.BotID == "" && e.AppID == "" && e.Subtype != "bot_message" && e.User != ""
+	human := humanEvent(e)
+	if human {
+		if _, ok := a.Config.Users[e.User]; !ok {
+			return "", nil
+		}
+	}
 	if human && a.Config.RequireMention && !mention {
 		return "", nil
 	}
@@ -171,11 +180,21 @@ func splitKey(key string) (string, string, string, error) {
 	return v[0], v[1], v[2], nil
 }
 func (a *Agent) Drain(ctx context.Context) error {
-	if e := a.syncReactions(ctx); e != nil {
-		return e
-	}
 	rows, e := a.Store.Pending()
 	if e != nil {
+		return e
+	}
+	// Cancel revoked human requests before syncing their pending reactions.
+	for _, row := range rows {
+		if row.Payload != nil && humanEvent(row.Payload.Event) {
+			if _, ok := a.Config.Users[row.Payload.Event.User]; !ok {
+				if e := a.Store.Cancel(row.ID); e != nil {
+					return e
+				}
+			}
+		}
+	}
+	if e := a.syncReactions(ctx); e != nil {
 		return e
 	}
 	held := map[string]bool{}
@@ -251,8 +270,13 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 	p := *row.Payload
 	e := p.Event
 	actor := p.Actor
+	if humanEvent(e) {
+		if _, ok := a.Config.Users[e.User]; !ok {
+			return true, a.Store.Cancel(row.ID)
+		}
+	}
 	selected, ok := a.Config.Users[actor]
-	if strings.HasPrefix(actor, "automation:") || !ok {
+	if strings.HasPrefix(actor, "automation:") {
 		ok = a.Config.Automation != nil
 		if ok {
 			selected = *a.Config.Automation
