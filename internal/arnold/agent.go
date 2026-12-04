@@ -301,19 +301,33 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		target, err = a.Store.Binding(row.Key, actor, selected.Identity, selected.Profile)
-		if err != nil {
-			return false, err
-		}
 	}
 	var targetTask Task
-	if target != nil {
-		targetTask, err = a.Paddock.Show(ctx, target.Task)
+	if p.Prepared != nil {
+		if target != nil {
+			if targetTask, err = a.Paddock.Show(ctx, target.Task); err != nil {
+				return false, err
+			}
+		}
+	} else {
+		// Route by execution context, not by speaker: any accepted participant
+		// whose identity/profile matches joins the thread's canonical task. A
+		// participant with a different identity/profile never enters it.
+		candidates, err := a.Store.Conversations(row.Key, selected.Identity, selected.Profile)
 		if err != nil {
 			return false, err
 		}
-		if p.Prepared == nil && targetTask.Session.Agent != "" && targetTask.Session.Agent != agent {
-			target = nil
+		for _, candidate := range candidates {
+			task, err := a.Paddock.Show(ctx, candidate.Task)
+			if err != nil {
+				return false, err
+			}
+			if task.Session.Agent != "" && task.Session.Agent != agent {
+				continue
+			}
+			chosen := candidate
+			target, targetTask = &chosen, task
+			break
 		}
 	}
 	team, channel, thread, err := splitKey(row.Key)
