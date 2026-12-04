@@ -23,11 +23,12 @@ type Route struct {
 	AutoSubscribeBots bool   `json:"autoSubscribeBots,omitempty"`
 }
 type Trigger struct {
-	ID       string `json:"id"`
-	Channel  string `json:"channel"`
-	BotID    string `json:"botId,omitempty"`
-	UserID   string `json:"userId,omitempty"`
-	Contains string `json:"contains,omitempty"`
+	RecurringAlerts bool   `json:"recurringAlerts,omitempty"`
+	ID              string `json:"id"`
+	Channel         string `json:"channel"`
+	BotID           string `json:"botId,omitempty"`
+	UserID          string `json:"userId,omitempty"`
+	Contains        string `json:"contains,omitempty"`
 }
 type Config struct {
 	TeamID          string           `json:"teamId"`
@@ -138,6 +139,9 @@ func (c Config) Validate() error {
 		if t.ID == "" || seen[t.ID] || c.Channels[t.Channel].Repo == "" || (t.BotID == "") == (t.UserID == "") || (strings.TrimSpace(t.Contains) == "" && (t.UserID != "" || t.Contains != "")) {
 			return fail("triggers need unique IDs, configured channels and one source; human sources require nonempty contains, bot sources may omit it")
 		}
+		if t.RecurringAlerts && t.BotID == "" {
+			return fail("recurringAlerts requires an exact bot source")
+		}
 		seen[t.ID] = true
 	}
 	return nil
@@ -180,16 +184,31 @@ type Prepared struct {
 	IdleTTL   string       `json:"idleTtl,omitempty"`
 }
 type Payload struct {
-	Event    Event     `json:"event"`
-	Actor    string    `json:"actor"`
-	Prepared *Prepared `json:"prepared,omitempty"`
+	Alert    *alertOccurrence `json:"alert,omitempty"`
+	Event    Event            `json:"event"`
+	Actor    string           `json:"actor"`
+	Prepared *Prepared        `json:"prepared,omitempty"`
 }
 type Receipt struct {
-	ID, Key, Phase, Task, Notice string
-	Payload                      *Payload
+	ID, Key, Phase, Task, Notice, AlertRoot string
+	Payload                                 *Payload
 }
-type Reaction struct{ ID, Channel, TS, Task, AfterTurn, State string }
+type Reaction struct{ ID, Channel, TS, Task, AfterTurn, State, Key string }
+
+// IdleCheckpoint is the subset of Paddock's idle state used to recognize
+// a resumable process expiry in show --json.
+type IdleCheckpoint struct {
+	Generation     int    `json:"generation"`
+	Phase          string `json:"phase"`
+	DrainConfirmed bool   `json:"drain_confirmed"`
+	PaneClosed     bool   `json:"pane_closed"`
+}
 type Task struct {
+	Idle               *IdleCheckpoint `json:"idle,omitempty"`
+	WorkspaceRemovedAt string          `json:"workspace_removed_at,omitempty"`
+	Archive            struct {
+		Phase string `json:"phase"`
+	} `json:"archive,omitempty"`
 	ID         string `json:"id"`
 	Runtime    string `json:"runtime"`
 	Status     string `json:"status"`
@@ -203,6 +222,7 @@ type Task struct {
 		GitHubActor string `json:"github_actor"`
 	} `json:"provenance"`
 	Session struct {
+		Generation     int    `json:"generation,omitempty"`
 		Agent          string `json:"agent"`
 		ConversationID string `json:"conversation_id"`
 	} `json:"session"`
@@ -298,6 +318,7 @@ type PaddockClient interface {
 	Output(context.Context, string, string) (OutputPage, error)
 }
 type Chat interface {
+	Permalink(context.Context, string, string) (string, error)
 	Context(context.Context, string, string, string) (string, error)
 	Post(context.Context, string, string, string, string) error
 	Reaction(context.Context, string, string, bool) error

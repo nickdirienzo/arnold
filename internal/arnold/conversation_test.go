@@ -207,7 +207,7 @@ func TestLegacySplitRowsOrderDeterministically(t *testing.T) {
 		}
 	}
 	f.restart() // startup backfill from legacy bindings
-	got, e := f.a.Store.Conversations("T1:C1:1", "engineer-a", "implementation")
+	got, e := f.a.Store.Conversations("T1:C1:1", "engineer-a", "implementation", "project")
 	if e != nil || len(got) != 2 || got[0].Task != "taskA" || got[1].Task != "taskB" {
 		t.Fatal("legacy ordering", got, e)
 	}

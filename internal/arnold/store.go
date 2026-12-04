@@ -59,6 +59,10 @@ func OpenStore(path string) (s *Store, err error) {
 	_, err = s.db.Exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
  CREATE TABLE IF NOT EXISTS threads (key TEXT PRIMARY KEY,task TEXT,actor TEXT,identity TEXT,profile TEXT);
  CREATE TABLE IF NOT EXISTS bindings (key TEXT,actor TEXT,identity TEXT,profile TEXT,task TEXT,PRIMARY KEY(key,actor,identity,profile));
+ CREATE TABLE IF NOT EXISTS alert_investigations (
+ task TEXT PRIMARY KEY, scope TEXT NOT NULL, root TEXT NOT NULL, repo TEXT NOT NULL, latest INTEGER NOT NULL, open INTEGER NOT NULL);
+ CREATE INDEX IF NOT EXISTS alert_scope_time ON alert_investigations(scope,latest);
+ CREATE UNIQUE INDEX IF NOT EXISTS open_alert_scope ON alert_investigations(scope) WHERE open=1;
  CREATE TABLE IF NOT EXISTS task_images (task TEXT,file_id TEXT,PRIMARY KEY(task,file_id));
  CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY,key TEXT,payload TEXT,phase TEXT DEFAULT 'pending',task TEXT,notice TEXT);
  CREATE TABLE IF NOT EXISTS observations (task TEXT PRIMARY KEY,status TEXT);
@@ -133,10 +137,11 @@ func (s *Store) Binding(key, actor, identity, profile string) (*Binding, error) 
 // thread_tasks keeps one append-only row per created task with its creator, so
 // an agent switch (A→B→A) cannot hide an earlier task. The per-actor bindings
 // table is still written for rollback compatibility but is no longer read.
-func (s *Store) Conversations(key, identity, profile string) ([]Binding, error) {
-	rows, e := s.db.Query(`SELECT b.key,b.task,b.actor,b.identity,b.profile FROM thread_tasks b
- WHERE b.key=? AND b.identity=? AND b.profile=?
- ORDER BY COALESCE((SELECT MIN(r.rowid) FROM receipts r WHERE r.task=b.task AND r.key=b.key),9223372036854775807),b.task`, key, identity, profile)
+func (s *Store) Conversations(key, identity, profile, repo string) ([]Binding, error) {
+	rows, e := s.db.Query(`SELECT COALESCE(i.root,b.key),b.task,b.actor,b.identity,b.profile FROM thread_tasks b
+ LEFT JOIN alert_investigations i ON i.task=b.task
+ WHERE b.key=? AND b.identity=? AND b.profile=? AND (i.task IS NULL OR i.repo=?)
+ ORDER BY COALESCE((SELECT MIN(r.rowid) FROM receipts r WHERE r.task=b.task AND r.key=b.key),9223372036854775807),b.task`, key, identity, profile, repo)
 	if e != nil {
 		return nil, e
 	}
@@ -191,7 +196,7 @@ func (s *Store) Prepare(id string, p Payload) error {
 	return e
 }
 func (s *Store) receipts(phase string) ([]Receipt, error) {
-	rows, e := s.db.Query("SELECT id,key,COALESCE(payload,''),phase,COALESCE(task,''),COALESCE(notice,'') FROM receipts WHERE phase=? ORDER BY rowid", phase)
+	rows, e := s.db.Query("SELECT id,key,COALESCE(payload,''),phase,COALESCE(task,''),COALESCE(notice,''),COALESCE((SELECT root FROM alert_investigations WHERE task=receipts.task),'') FROM receipts WHERE phase=? ORDER BY rowid", phase)
 	if e != nil {
 		return nil, e
 	}
@@ -200,7 +205,7 @@ func (s *Store) receipts(phase string) ([]Receipt, error) {
 	for rows.Next() {
 		var r Receipt
 		var raw string
-		if e = rows.Scan(&r.ID, &r.Key, &raw, &r.Phase, &r.Task, &r.Notice); e != nil {
+		if e = rows.Scan(&r.ID, &r.Key, &raw, &r.Phase, &r.Task, &r.Notice, &r.AlertRoot); e != nil {
 			return nil, e
 		}
 		if raw != "" {
@@ -216,8 +221,41 @@ func (s *Store) receipts(phase string) ([]Receipt, error) {
 func (s *Store) Pending() ([]Receipt, error) { return s.receipts("pending") }
 func (s *Store) Notices() ([]Receipt, error) { return s.receipts("accepted") }
 func (s *Store) Bind(r Receipt, task, actor, identity, profile, afterTurn string) error {
+	return s.bind(r, task, actor, identity, profile, afterTurn, "")
+}
+
+func (s *Store) bind(r Receipt, task, actor, identity, profile, afterTurn, uncertain string) error {
 	return s.tx(func(tx *sql.Tx) error {
-		if r.Payload != nil && r.Payload.Prepared != nil {
+		notice := uncertain
+		if r.Payload != nil && r.Payload.Alert != nil {
+			alert := r.Payload.Alert
+			prepared := r.Payload.Prepared
+			if prepared.Target == nil {
+				if _, err := tx.Exec("INSERT INTO alert_investigations(task,scope,root,repo,latest,open) VALUES(?,?,?,?,?,?)", task, alert.Scope, r.Key, prepared.Repo, alert.Timestamp, !alert.Resolved); err != nil {
+					return err
+				}
+			} else {
+				// A pending external message can settle after Poll observed closure.
+				// Updating evidence must never reopen that generation.
+				if _, err := tx.Exec("UPDATE alert_investigations SET open=open AND ?,latest=MAX(latest,?) WHERE scope=? AND task=?", !alert.Resolved, alert.Timestamp, alert.Scope, task); err != nil {
+					return err
+				}
+				if notice == "" {
+					notice = "This occurrence was added to the investigation."
+				}
+			}
+		}
+		if uncertain != "" {
+			// Preserve the attempted target for follow-ups and retain the
+			// disposition after the one-time operator notice is delivered.
+			if _, err := tx.Exec("INSERT OR REPLACE INTO observations VALUES(?,?)", "uncertain:"+r.ID, task); err != nil {
+				return err
+			}
+			if _, err := tx.Exec("UPDATE message_reactions SET state='remove' WHERE receipt=?", r.ID); err != nil {
+				return err
+			}
+		}
+		if uncertain == "" && r.Payload != nil && r.Payload.Prepared != nil {
 			for _, image := range r.Payload.Prepared.Images {
 				if _, err := tx.Exec("INSERT OR IGNORE INTO task_images VALUES(?,?)", task, image.FileID); err != nil {
 					return err
@@ -229,13 +267,12 @@ func (s *Store) Bind(r Receipt, task, actor, identity, profile, afterTurn string
 			args []any
 		}{
 			{"INSERT OR REPLACE INTO threads VALUES(?,?,?,?,?)", []any{r.Key, task, actor, identity, profile}},
-			// Only a task's creation records a requester. A follower delivered
-			// into an existing task gets no row, so the original requester stays
-			// authoritative and earlier tasks are never overwritten.
+			// Each linked root records the original task creator. Later speakers
+			// in that thread never replace the creator or hide earlier tasks.
 			{"INSERT INTO bindings(key,actor,identity,profile,task) SELECT ?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM thread_tasks WHERE key=? AND task=?) AND NOT EXISTS(SELECT 1 FROM bindings WHERE key=? AND task=?) ON CONFLICT(key,actor,identity,profile) DO UPDATE SET task=excluded.task", []any{r.Key, actor, identity, profile, task, r.Key, task, r.Key, task}},
 			{"INSERT OR IGNORE INTO thread_tasks(key,task,actor,identity,profile) VALUES(?,?,?,?,?)", []any{r.Key, task, actor, identity, profile}},
-			{"INSERT OR IGNORE INTO access_watches(key,task) VALUES(?,?)", []any{r.Key, task}},
-			{"UPDATE receipts SET task=?,phase='accepted',payload=NULL WHERE id=?", []any{task, r.ID}},
+			{"INSERT OR IGNORE INTO access_watches(key,task) SELECT ?,? WHERE NOT EXISTS (SELECT 1 FROM alert_investigations WHERE task=? AND root!=?)", []any{r.Key, task, task, r.Key}},
+			{"UPDATE receipts SET task=?,phase='accepted',payload=NULL,notice=NULLIF(?, '') WHERE id=?", []any{task, notice, r.ID}},
 			{"UPDATE message_reactions SET task=?,after_turn=? WHERE receipt=?", []any{task, afterTurn, r.ID}},
 		} {
 			if _, e := tx.Exec(q.sql, q.args...); e != nil {
@@ -268,7 +305,7 @@ func (s *Store) Finish(id, notice string) error {
 }
 func (s *Store) Done(id string) error {
 	return s.tx(func(tx *sql.Tx) error {
-		if _, e := tx.Exec("UPDATE message_reactions SET state='remove' WHERE receipt=? AND state!='done' AND EXISTS(SELECT 1 FROM receipts WHERE id=? AND notice IS NOT NULL AND notice!='')", id, id); e != nil {
+		if _, e := tx.Exec("UPDATE message_reactions SET state='remove' WHERE receipt=? AND state!='done' AND EXISTS(SELECT 1 FROM receipts WHERE id=? AND task IS NULL AND notice IS NOT NULL AND notice!='')", id, id); e != nil {
 			return e
 		}
 		_, e := tx.Exec("UPDATE receipts SET phase='done',notice=NULL WHERE id=?", id)
@@ -276,7 +313,7 @@ func (s *Store) Done(id string) error {
 	})
 }
 func (s *Store) Tasks() ([]TaskRef, error) {
-	rows, e := s.db.Query("SELECT DISTINCT key,task FROM receipts WHERE task IS NOT NULL ORDER BY rowid")
+	rows, e := s.db.Query("SELECT COALESCE(i.root,r.key),r.task FROM receipts r LEFT JOIN alert_investigations i ON i.task=r.task WHERE r.task IS NOT NULL GROUP BY COALESCE(i.root,r.key),r.task ORDER BY MIN(r.rowid)")
 	if e != nil {
 		return nil, e
 	}
@@ -390,14 +427,14 @@ func (s *Store) ActiveStreams(task string) ([]StreamRef, error) {
 }
 func scanReaction(row interface{ Scan(...any) error }) (*Reaction, error) {
 	r := &Reaction{}
-	e := row.Scan(&r.ID, &r.Channel, &r.TS, &r.Task, &r.AfterTurn, &r.State)
+	e := row.Scan(&r.ID, &r.Channel, &r.TS, &r.Task, &r.AfterTurn, &r.State, &r.Key)
 	if e == sql.ErrNoRows {
 		return nil, nil
 	}
 	return r, e
 }
 
-const reactionFields = "receipt,channel,ts,COALESCE(task,''),COALESCE(after_turn,''),state"
+const reactionFields = "receipt,channel,ts,COALESCE(task,''),COALESCE(after_turn,''),state,(SELECT key FROM receipts WHERE id=receipt)"
 
 func (s *Store) Reaction(id string) (*Reaction, error) {
 	return scanReaction(s.db.QueryRow("SELECT "+reactionFields+" FROM message_reactions WHERE receipt=?", id))

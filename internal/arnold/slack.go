@@ -75,7 +75,7 @@ func (s *Slack) api(ctx context.Context, method string, args any, app bool, out 
 		token = s.AppToken
 	}
 	httpMethod, endpoint := http.MethodPost, base+method
-	if method == "conversations.replies" || method == "files.info" {
+	if method == "conversations.replies" || method == "files.info" || method == "chat.getPermalink" {
 		// This read endpoint accepts query parameters, not a JSON body.
 		var params map[string]any
 		if e = json.Unmarshal(b, &params); e != nil {
@@ -321,6 +321,19 @@ func (s *Slack) ContextWithFiles(ctx context.Context, channel, ts, exclude strin
 	result.Text = text
 	return result, nil
 }
+func (s *Slack) Permalink(ctx context.Context, channel, ts string) (string, error) {
+	var result struct {
+		Permalink string `json:"permalink"`
+	}
+	if err := s.API(ctx, "chat.getPermalink", map[string]string{"channel": channel, "message_ts": ts}, false, &result); err != nil {
+		return "", err
+	}
+	if result.Permalink == "" {
+		return "", fmt.Errorf("Slack returned an empty message permalink")
+	}
+	return result.Permalink, nil
+}
+
 func (s *Slack) Post(ctx context.Context, channel, ts, text, id string) error {
 	if len(id) < 32 {
 		return fmt.Errorf("invalid delivery ID")

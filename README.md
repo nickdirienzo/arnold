@@ -72,7 +72,7 @@ Set `autoSubscribe: true` on a channel to start a conversation for every new top
 
 Invite Arnold to the channel so it receives messages. Replies continue an activated thread, including replies received while its first request is pending. Replies to older, inactive threads still need a mention. The default is `false`; bot messages require the additional setting below or explicit automatic triggers. Restart Arnold after changing configuration. Enabling the setting does not backfill existing messages.
 
-To include every bot-posted alert in that channel, also set `autoSubscribeBots: true` and configure `automation` with a named identity and profile. This explicitly trusts all bot sources in the selected channel. Each new top-level bot message starts a conversation; bot replies continue activated threads. Arnold's own messages are always ignored. Set `automation.recipientUserId` for Slack's assistant thinking blocks on these conversations. For selected bot sources or text matches, use automatic triggers instead.
+To include every bot-posted alert in that channel, also set `autoSubscribeBots: true` and configure `automation` with a named identity and profile. This explicitly trusts all bot sources in the selected channel. By default each new top-level bot message starts a conversation; bot replies continue activated threads. Arnold's own messages are always ignored. Set `automation.recipientUserId` for Slack's assistant thinking blocks on these conversations. For selected bot sources or text matches, use automatic triggers instead.
 
 ## Conversation and identity behavior
 
@@ -114,6 +114,31 @@ For webhook and PagerDuty alerts, use their actual Slack bot IDs (not display na
 ```
 
 An automatic event starts or continues the same conversation path as a human mention. There are no incident objects, remediation workflows or independent task scheduler. Set `automation.recipientUserId` to a channel member ID for assistant thinking blocks in bot-initiated conversations. Without a human recipient, answers use ordinary replies and diagnostics remain local.
+
+### Recurring alerts across root threads
+
+The existing Slack message envelope identifies the workspace, channel, bot, root and message timestamp. A bot can publish many monitors and groups. The original intake model and checked-in examples supply no stable upstream monitor, incident or group field. Recurrence is opt-in per exact bot trigger. Enable it only for a sender that generates the first line itself from authoritative alert fields and prevents forwarded or user-authored text from occupying that line.
+
+```json
+{"id": "sample-monitor", "channel": "C123", "botId": "B123", "recurringAlerts": true}
+```
+
+The sender puts this header at the start of the root message's top-level `text`, followed by a newline and its usual evidence. A synthetic firing message looks like this.
+
+```text
+arnold-alert-v1 firing monitor-7 zone-a
+Synthetic probe returned status 500.
+```
+
+The three values are the state (`firing` or `resolved`), a stable monitor or incident ID, and a stable group ID. IDs are case-sensitive ASCII tokens of 1–128 characters, starting with a letter or digit and continuing with letters, digits, underscores, periods, colons or hyphens. Use single spaces. The group must identify the complete upstream group. A genuinely ungrouped monitor can emit a fixed group ID. A sender that cannot distinguish overlapping incidents for a monitor/group must supply distinct incident IDs or omit the header. State changes, including resolution, use distinct root messages. For a sender configured to publish only triggers, enable end notifications for the opted-in monitors so the sender can emit the matching `resolved` header.
+
+Arnold matches the workspace, channel, repository, Paddock identity, profile, agent, configured trigger, bot, alert ID and group exactly. Ordinary human mentions, channel-wide bot subscriptions, missing or conflicting headers, quoted headers and legacy receipts retain their thread routing. A root delivered after someone has already started an investigation in that thread follows the established thread. No titles, URLs, message similarity or model judgments participate in the match.
+
+The first durably admitted root owns the investigation. Later occurrences retain separate Slack message receipts, and each adds its source thread and evidence to the task. A linked root receives a pointer to the original alert. Compatible participants can reply in either thread with their own speaker attribution. Public output has one cursor per task and a turn ID without an originating Slack message ID, so Arnold posts answers in the original root. Approval cards for the shared task are confined to that root. A participant with a different execution context starts or continues their own task in the thread where they spoke.
+
+A `resolved` root supplies the closing evidence. The next firing opens a fresh task. A standalone resolution is investigated in its own closed generation. A completed agent turn and a confirmed idle expiry both leave the investigation open. For a stopped task, Arnold reads Paddock’s `idle.phase=expired` checkpoint. It requires a saved conversation, a matching positive session generation, a confirmed drain and a closed pane. A repeat uses the existing task’s durable message receipt, through which Paddock can resume the conversation. An in-progress release or incomplete expiry checkpoint holds the occurrence for reconciliation. Generic stops, failed or completed tasks, and workspace removal or archival end cross-thread reuse as a fallback. Unknown or unavailable task status holds the receipt for recovery. Once Arnold observes closure, resuming an old Slack thread preserves its original task and cannot reopen that task to new roots. Late occurrences at or before a closed investigation's last recorded Slack timestamp stay separate, as does a resolution that predates newer evidence.
+
+Concurrent arrivals use the SQLite receipt order and the single dispatch worker. While delivery is pending, later occurrences in the same scope wait. Restart retries the frozen launch or message with its original external ID. A claimed or uncertain message retains its attempted task and source receipt and produces an inspection notice in the originating thread. The current message text and images follow the existing pending-payload retention policy.
 
 ## State and recovery
 

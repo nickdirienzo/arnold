@@ -69,9 +69,11 @@ func (p *fakePaddock) Output(_ context.Context, id, after string) (OutputPage, e
 }
 
 type fakeChat struct {
-	posts     []string
-	events    []StreamEvent
-	reactions []struct {
+	postThreads  []string
+	permalinkErr error
+	posts        []string
+	events       []StreamEvent
+	reactions    []struct {
 		channel, ts string
 		add         bool
 	}
@@ -85,10 +87,14 @@ func (c *fakeChat) Context(context.Context, string, string, string) (string, err
 	c.contextCalls++
 	return "parent alert", c.contextErr
 }
+func (c *fakeChat) Permalink(_ context.Context, channel, ts string) (string, error) {
+	return "https://example.invalid/" + channel + "/" + ts, c.permalinkErr
+}
 func (c *fakeChat) Post(_ context.Context, channel, ts, text, id string) error {
 	if c.postErr != nil {
 		return c.postErr
 	}
+	c.postThreads = append(c.postThreads, channel+":"+ts)
 	c.posts = append(c.posts, text)
 	return nil
 }
