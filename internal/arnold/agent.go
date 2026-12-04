@@ -17,6 +17,7 @@ type Agent struct {
 	Slack            Chat
 	BotUserID, BotID string
 	Log              *slog.Logger
+	drainMu          sync.Mutex
 	reactionsMu      sync.Mutex
 	reactions        map[string]chan struct{}
 	reactionRetry    time.Time
@@ -36,6 +37,18 @@ func (a *Agent) logError(message string, e error) {
 }
 func humanEvent(e Event) bool {
 	return e.BotID == "" && e.AppID == "" && e.Subtype != "bot_message" && e.User != ""
+}
+
+func (a *Agent) matchTrigger(e Event) *Trigger {
+	for i := range a.Config.Triggers {
+		t := &a.Config.Triggers[i]
+		fromBot := t.BotID != "" && t.BotID == e.BotID
+		fromHuman := t.UserID != "" && humanEvent(e) && t.UserID == e.User
+		if t.Channel == e.Channel && (fromBot || fromHuman) && strings.Contains(e.Text, t.Contains) {
+			return t
+		}
+	}
+	return nil
 }
 
 func (a *Agent) Receive(body Envelope) (string, error) {
@@ -59,14 +72,7 @@ func (a *Agent) Receive(body Envelope) (string, error) {
 	if human && a.Config.RequireMention && !mention {
 		return "", nil
 	}
-	var trigger *Trigger
-	for _, t := range a.Config.Triggers {
-		if t.Channel == e.Channel && ((t.BotID != "" && t.BotID == e.BotID) || (t.UserID != "" && human && t.UserID == e.User)) && strings.Contains(e.Text, t.Contains) {
-			copy := t
-			trigger = &copy
-			break
-		}
-	}
+	trigger := a.matchTrigger(e)
 	actor := ""
 	if human {
 		active, err := a.Store.Active(key)
@@ -94,7 +100,8 @@ func (a *Agent) Receive(body Envelope) (string, error) {
 		return "", nil
 	}
 	id := Hash(body.TeamID + ":" + e.Channel + ":" + e.TS)
-	inserted, err := a.Store.Accept(id, key, Payload{Event: e, Actor: actor})
+	alert := a.recurringAlert(e, trigger)
+	inserted, err := a.Store.Accept(id, key, Payload{Event: e, Actor: actor, Alert: alert})
 	if !inserted || err != nil {
 		return "", err
 	}
@@ -132,7 +139,7 @@ func (a *Agent) SyncReaction(ctx context.Context, id string) {
 			a.logError("Reaction state unavailable", e)
 			return
 		}
-		if row == nil || (row.State != "add" && row.State != "remove") {
+		if row == nil || !strings.HasPrefix(row.Key, a.Config.TeamID+":") || (row.State != "add" && row.State != "remove") {
 			return
 		}
 		e = a.Slack.Reaction(ctx, row.Channel, row.TS, row.State == "add")
@@ -178,13 +185,17 @@ func splitKey(key string) (string, string, string, error) {
 	return v[0], v[1], v[2], nil
 }
 func (a *Agent) Drain(ctx context.Context) error {
+	// The store lease excludes other processes. Serialize local drainers too:
+	// receipt order elects one launcher, including after a process restart.
+	a.drainMu.Lock()
+	defer a.drainMu.Unlock()
 	rows, e := a.Store.Pending()
 	if e != nil {
 		return e
 	}
 	// Cancel revoked human requests before syncing their pending reactions.
 	for _, row := range rows {
-		if row.Payload != nil && humanEvent(row.Payload.Event) {
+		if strings.HasPrefix(row.Key, a.Config.TeamID+":") && row.Payload != nil && humanEvent(row.Payload.Event) {
 			if _, ok := a.Config.Users[row.Payload.Event.User]; !ok {
 				if e := a.Store.Cancel(row.ID); e != nil {
 					return e
@@ -196,21 +207,33 @@ func (a *Agent) Drain(ctx context.Context) error {
 		return e
 	}
 	held := map[string]bool{}
+	heldAlerts := map[string]bool{}
 	for _, row := range rows {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if held[row.Key] {
+		if !strings.HasPrefix(row.Key, a.Config.TeamID+":") {
 			continue
 		}
-		delivered, err := a.dispatch(ctx, row)
-		if err == nil {
-			if !delivered {
-				held[row.Key] = true
+		scope := ""
+		if row.Payload != nil && row.Payload.Alert != nil {
+			scope = row.Payload.Alert.Scope
+		}
+		var err error
+		if !held[row.Key] && !heldAlerts[scope] {
+			var delivered bool
+			delivered, err = a.dispatch(ctx, row)
+			if delivered && err == nil {
+				continue
 			}
-			continue
 		}
 		held[row.Key] = true
+		if scope != "" {
+			heldAlerts[scope] = true
+		}
+		if err == nil {
+			continue
+		}
 		a.logError("Dispatch deferred", err)
 		marker := "dispatch:" + row.ID
 		reported, e := a.Store.Status(marker)
@@ -250,6 +273,22 @@ func (a *Agent) Drain(ctx context.Context) error {
 			if e != nil {
 				return e
 			}
+			if team != a.Config.TeamID {
+				continue
+			}
+			if row.AlertRoot != "" && row.AlertRoot != row.Key {
+				_, source, root, err := splitKey(row.AlertRoot)
+				if err != nil {
+					return err
+				}
+				link, err := a.Slack.Permalink(ctx, source, root)
+				if err != nil {
+					a.logError("Alert thread permalink unavailable", err)
+					row.Notice += fmt.Sprintf(" Replies are in the original alert thread in <#%s> (message timestamp `%s`).", source, root)
+				} else {
+					row.Notice += " Replies are in <" + link + "|the original alert thread>."
+				}
+			}
 			if e = a.Slack.Post(ctx, channel, ts, row.Notice, Hash("receipt:"+team+":"+row.ID)); e != nil {
 				a.logError("Slack notice deferred", e)
 				continue
@@ -273,6 +312,16 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 			return true, a.Store.Cancel(row.ID)
 		}
 	}
+	team, channel, thread, err := splitKey(row.Key)
+	if err != nil {
+		return false, err
+	}
+	repo := a.Config.ChannelRoute(channel).Repo
+	if p.Alert != nil && !a.alertAuthorized(p, team) {
+		// A prepared run could already exist. Keep its receipt and scope
+		// reserved for reconciliation if the operator restores this route.
+		return false, fmt.Errorf("recurring alert authorization changed")
+	}
 	selected, ok := a.Config.Users[actor]
 	if strings.HasPrefix(actor, "automation:") {
 		ok = a.Config.Automation != nil
@@ -285,7 +334,6 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 	}
 	agent := a.Config.AgentName()
 	var previous, target *Binding
-	var err error
 	if p.Prepared != nil {
 		previous = p.Prepared.Previous
 		target = p.Prepared.Target
@@ -305,7 +353,14 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 	var targetTask Task
 	if p.Prepared != nil {
 		if target != nil {
-			if targetTask, err = a.Paddock.Show(ctx, target.Task); err != nil {
+			incompatible, err := a.Store.incompatibleInvestigation(target.Task, repo)
+			if err != nil {
+				return false, err
+			}
+			if incompatible {
+				return false, fmt.Errorf("investigation repository changed during delivery")
+			}
+			if targetTask, err = a.showRoutingTask(ctx, target.Task); err != nil {
 				return false, err
 			}
 		}
@@ -313,12 +368,12 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 		// Route by execution context, not by speaker: any accepted participant
 		// whose identity/profile matches joins the thread's canonical task. A
 		// participant with a different identity/profile never enters it.
-		candidates, err := a.Store.Conversations(row.Key, selected.Identity, selected.Profile)
+		candidates, err := a.Store.Conversations(row.Key, selected.Identity, selected.Profile, repo)
 		if err != nil {
 			return false, err
 		}
 		for _, candidate := range candidates {
-			task, err := a.Paddock.Show(ctx, candidate.Task)
+			task, err := a.showRoutingTask(ctx, candidate.Task)
 			if err != nil {
 				return false, err
 			}
@@ -330,10 +385,28 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 			break
 		}
 	}
-	team, channel, thread, err := splitKey(row.Key)
-	if err != nil {
-		return false, err
+	if p.Prepared == nil && p.Alert != nil {
+		if previous != nil || target != nil {
+			// A reply may have been dispatched before its root arrived.
+			// The established thread wins; do not enroll it in another group.
+			p.Alert = nil
+		} else {
+			target, targetTask, err = a.recurringTarget(ctx, p.Alert.Scope)
+			if err != nil {
+				return false, err
+			}
+			// A late root from a closed lifetime, or a resolution predating
+			// newer evidence, goes to its own thread and cannot close a successor.
+			stale, err := a.Store.staleAlert(p.Alert)
+			if err != nil {
+				return false, err
+			}
+			if stale {
+				p.Alert, target = nil, nil
+			}
+		}
 	}
+
 	if p.Prepared == nil {
 		lines := []string{}
 		contextText := ""
@@ -363,6 +436,12 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 			lines = append(lines, "Earlier Slack messages (bounded context):\n"+contextText)
 		}
 
+		if p.Alert == nil && target != nil && target.Key != "" && target.Key != row.Key {
+			lines = append(lines, "Follow-up in Slack thread "+row.Key+".")
+		}
+		if p.Alert != nil {
+			lines = append(lines, fmt.Sprintf("Alert occurrence in Slack thread %s (alert %s, group %s, resolved=%t).", row.Key, p.Alert.Monitor, p.Alert.Group, p.Alert.Resolved))
+		}
 		lines = append(lines, "Current message from "+actor+":\n"+e.Text)
 		var images []InputImage
 		if hasImages {
@@ -421,7 +500,11 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 		case "pending":
 			return false, nil
 		case "uncertain", "claimed":
-			return true, a.Store.Finish(row.ID, fmt.Sprintf("Delivery to Paddock task `%s` is uncertain. Inspect it with paddock attach before sending another request. Arnold will not replay this message.", target.Task))
+			notice := fmt.Sprintf("Delivery to Paddock task `%s` is uncertain. Inspect it with paddock attach before sending another request. Arnold will not replay this message.", target.Task)
+			if p.Alert != nil {
+				return true, a.Store.bind(row, target.Task, target.Actor, selected.Identity, selected.Profile, p.Prepared.AfterTurn, notice)
+			}
+			return true, a.Store.Finish(row.ID, notice)
 		case "delivered":
 			// Record the task's creator, not the current speaker; Bind never
 			// re-points an existing task.
@@ -453,14 +536,23 @@ func (a *Agent) Poll(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		_, channel, thread, e := splitKey(ref.Key)
+		team, channel, thread, e := splitKey(ref.Key)
 		if e != nil {
 			return e
+		}
+		if team != a.Config.TeamID {
+			continue
 		}
 		detail, showErr := a.Paddock.Show(ctx, ref.Task)
 		if showErr != nil {
 			a.logError("Status deferred for "+ref.Task, showErr)
 		} else {
+			if detail.ID != ref.Task {
+				return fmt.Errorf("Paddock returned a different task during polling")
+			}
+			if e := a.Store.observeInvestigation(detail); e != nil {
+				return e
+			}
 			access := "clear"
 			if detail.Blocked {
 				access = "pending review"

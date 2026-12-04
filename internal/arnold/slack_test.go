@@ -33,7 +33,7 @@ func newSlackFixture(t *testing.T) *slackFixture {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var args map[string]any
 		method := strings.TrimPrefix(r.URL.Path, "/")
-		if method == "conversations.replies" || method == "files.info" {
+		if method == "conversations.replies" || method == "files.info" || method == "chat.getPermalink" {
 			if r.Method != http.MethodGet || r.ContentLength > 0 {
 				t.Error("thread history must use GET query parameters, without a JSON body")
 			}
@@ -312,5 +312,19 @@ func TestSocketModeDurableAcknowledgementAndReconnect(t *testing.T) {
 	}
 	if connections != 2 || acks != 2 || reactions != 1 {
 		t.Fatalf("socket dedup/reconnect: %d %d %d", connections, acks, reactions)
+	}
+}
+
+func TestAlertThreadPermalink(t *testing.T) {
+	f := newSlackFixture(t)
+	f.hook = func(method string, args map[string]any) (any, int) {
+		if method != "chat.getPermalink" || args["channel"] != "C1" || args["message_ts"] != "1.000001" {
+			t.Error("wrong canonical root", method, args)
+		}
+		return map[string]any{"ok": true, "permalink": "https://example.invalid/thread"}, 200
+	}
+	link, err := f.s.Permalink(testContext, "C1", "1.000001")
+	if err != nil || link != "https://example.invalid/thread" {
+		t.Fatal(link, err)
 	}
 }

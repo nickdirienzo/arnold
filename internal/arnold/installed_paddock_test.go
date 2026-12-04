@@ -296,3 +296,34 @@ func TestInstalledPaddockOutputContract(t *testing.T) {
 		t.Fatal("completed output replayed")
 	}
 }
+
+func TestInstalledPaddockShowIdleExpiry(t *testing.T) {
+	binary := os.Getenv("ARNOLD_PADDOCK_TEST_BIN")
+	if binary == "" {
+		t.Skip("set ARNOLD_PADDOCK_TEST_BIN to exercise the installed CLI")
+	}
+	registry := t.TempDir()
+	t.Setenv("PADDOCK_HOME", registry)
+	t.Setenv("PATH", registry) // This synthetic terminal has no live backend.
+	t.Setenv("REX_SERVER", "unix://"+filepath.Join(registry, "no-rex.sock"))
+	const id = "0123456789abcdef01234567"
+	record := `{
+		"version":1, "id":"0123456789abcdef01234567", "status":"stopped", "runtime":"openshell",
+		"idle_ttl":"30m0s", "session":{"agent":"codex","generation":2,"conversation_id":"saved-conversation"},
+		"idle":{"phase":"expired","generation":2,"drain_confirmed":true,"pane_closed":true}
+	}`
+	dir := filepath.Join(registry, "tasks")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, id+".json"), []byte(record), 0600); err != nil {
+		t.Fatal(err)
+	}
+	task, err := (Paddock{Binary: binary}).Show(testContext, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.ID != id || task.Status != "stopped" || investigationLifecycle(task) != investigationOpen {
+		t.Fatalf("installed show dropped the resumable idle checkpoint: %+v", task)
+	}
+}

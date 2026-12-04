@@ -34,6 +34,12 @@ func scanAccessCard(row interface{ Scan(...any) error }) (c accessCard, err erro
 	return
 }
 
+// A recurring alert receipt proves evidence delivery in its source thread.
+// Only the task's original thread can host approval controls.
+const accessThreadBound = `SELECT EXISTS(SELECT 1 FROM receipts r
+	LEFT JOIN alert_investigations i ON i.task=r.task
+	WHERE r.key=? AND r.task=? AND (i.root IS NULL OR i.root=r.key))`
+
 func (s *Store) saveAccessProposal(ref TaskRef, p AccessProposal) (accessCard, error) {
 	if p.TaskID != ref.Task || p.ID == "" || p.Revision == "" || p.Kind != "network" {
 		return accessCard{}, fmt.Errorf("invalid access proposal identity")
@@ -48,7 +54,7 @@ func (s *Store) saveAccessProposal(ref TaskRef, p AccessProposal) (accessCard, e
 	}
 	err = s.tx(func(tx *sql.Tx) error {
 		var bound bool
-		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM receipts WHERE key=? AND task=?)", ref.Key, ref.Task).Scan(&bound); err != nil {
+		if err := tx.QueryRow(accessThreadBound, ref.Key, ref.Task).Scan(&bound); err != nil {
 			return err
 		}
 		if !bound {
@@ -198,7 +204,7 @@ func (s *Store) acceptAccessAction(i AccessInteraction, decision string) (bool, 
 			return nil
 		}
 		var bound bool
-		if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM receipts WHERE key=? AND task=?)", c.Key, c.TaskID).Scan(&bound); err != nil {
+		if err = tx.QueryRow(accessThreadBound, c.Key, c.TaskID).Scan(&bound); err != nil {
 			return err
 		}
 		if !bound {
