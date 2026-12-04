@@ -71,7 +71,10 @@ func OpenStore(path string) (s *Store, err error) {
  CREATE UNIQUE INDEX IF NOT EXISTS access_card_revision ON access_cards(key,task,request,revision);
  CREATE INDEX IF NOT EXISTS access_card_token ON access_cards(token_hash);
  CREATE TABLE IF NOT EXISTS access_actions (id TEXT PRIMARY KEY,card TEXT NOT NULL UNIQUE,task TEXT NOT NULL,request TEXT NOT NULL,payload TEXT NOT NULL,phase TEXT NOT NULL DEFAULT 'pending',result TEXT NOT NULL DEFAULT '',error TEXT NOT NULL DEFAULT '');
- INSERT OR IGNORE INTO bindings SELECT key,actor,identity,profile,task FROM threads;`)
+ CREATE INDEX IF NOT EXISTS receipts_task ON receipts(task);
+ INSERT OR IGNORE INTO bindings SELECT key,actor,identity,profile,task FROM threads;
+ CREATE TABLE IF NOT EXISTS thread_tasks (key TEXT NOT NULL,task TEXT NOT NULL,actor TEXT NOT NULL,identity TEXT NOT NULL,profile TEXT NOT NULL,PRIMARY KEY(key,task));
+ INSERT OR IGNORE INTO thread_tasks(key,task,actor,identity,profile) SELECT key,task,actor,identity,profile FROM bindings WHERE task IS NOT NULL AND task!='' ORDER BY rowid;`)
 	if err != nil {
 		return nil, err
 	}
@@ -117,6 +120,40 @@ func (s *Store) Thread(key string) (*Binding, error) {
 }
 func (s *Store) Binding(key, actor, identity, profile string) (*Binding, error) {
 	return s.binding("SELECT key,task,actor,identity,profile FROM bindings WHERE key=? AND actor=? AND identity=? AND profile=?", key, actor, identity, profile)
+}
+
+// Conversations returns the tasks in a Slack thread that run under exactly the
+// given identity and profile, regardless of which participant created them.
+// A Slack thread is one conversation: followers from other authorized humans or
+// automation join the canonical task instead of starting another one. Order is
+// deterministic so threads split by earlier per-actor routing converge: the
+// task first recorded by a receipt in the thread wins, then legacy rows without
+// receipts, then task ID.
+//
+// thread_tasks keeps one append-only row per created task with its creator, so
+// an agent switch (A→B→A) cannot hide an earlier task. The per-actor bindings
+// table is still written for rollback compatibility but is no longer read.
+func (s *Store) Conversations(key, identity, profile string) ([]Binding, error) {
+	rows, e := s.db.Query(`SELECT b.key,b.task,b.actor,b.identity,b.profile FROM thread_tasks b
+ WHERE b.key=? AND b.identity=? AND b.profile=?
+ ORDER BY COALESCE((SELECT MIN(r.rowid) FROM receipts r WHERE r.task=b.task AND r.key=b.key),9223372036854775807),b.task`, key, identity, profile)
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	var out []Binding
+	seen := map[string]bool{}
+	for rows.Next() {
+		var b Binding
+		if e = rows.Scan(&b.Key, &b.Task, &b.Actor, &b.Identity, &b.Profile); e != nil {
+			return nil, e
+		}
+		if !seen[b.Task] {
+			seen[b.Task] = true
+			out = append(out, b)
+		}
+	}
+	return out, rows.Err()
 }
 func (s *Store) Active(key string) (bool, error) {
 	var n int
@@ -192,7 +229,11 @@ func (s *Store) Bind(r Receipt, task, actor, identity, profile, afterTurn string
 			args []any
 		}{
 			{"INSERT OR REPLACE INTO threads VALUES(?,?,?,?,?)", []any{r.Key, task, actor, identity, profile}},
-			{"INSERT OR REPLACE INTO bindings VALUES(?,?,?,?,?)", []any{r.Key, actor, identity, profile, task}},
+			// Only a task's creation records a requester. A follower delivered
+			// into an existing task gets no row, so the original requester stays
+			// authoritative and earlier tasks are never overwritten.
+			{"INSERT INTO bindings(key,actor,identity,profile,task) SELECT ?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM thread_tasks WHERE key=? AND task=?) AND NOT EXISTS(SELECT 1 FROM bindings WHERE key=? AND task=?) ON CONFLICT(key,actor,identity,profile) DO UPDATE SET task=excluded.task", []any{r.Key, actor, identity, profile, task, r.Key, task, r.Key, task}},
+			{"INSERT OR IGNORE INTO thread_tasks(key,task,actor,identity,profile) VALUES(?,?,?,?,?)", []any{r.Key, task, actor, identity, profile}},
 			{"INSERT OR IGNORE INTO access_watches(key,task) VALUES(?,?)", []any{r.Key, task}},
 			{"UPDATE receipts SET task=?,phase='accepted',payload=NULL WHERE id=?", []any{task, r.ID}},
 			{"UPDATE message_reactions SET task=?,after_turn=? WHERE receipt=?", []any{task, afterTurn, r.ID}},
@@ -252,7 +293,7 @@ func (s *Store) Tasks() ([]TaskRef, error) {
 }
 func (s *Store) Requester(task string) (string, error) {
 	var a string
-	e := s.db.QueryRow("SELECT actor FROM bindings WHERE task=? LIMIT 1", task).Scan(&a)
+	e := s.db.QueryRow("SELECT actor FROM (SELECT actor,0 AS src,rowid AS n FROM thread_tasks WHERE task=? UNION ALL SELECT actor,1,rowid FROM bindings WHERE task=?) ORDER BY src,n LIMIT 1", task, task).Scan(&a)
 	if e == sql.ErrNoRows {
 		return "", nil
 	}
