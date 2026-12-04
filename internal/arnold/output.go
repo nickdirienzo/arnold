@@ -19,6 +19,12 @@ func Chunks(text string, size int) []string {
 	return out
 }
 func RelayOutput(ctx context.Context, task, channel, thread string, p PaddockClient, chat Chat, store *Store, recipient Recipient) error {
+	return relayOutput(ctx, task, channel, thread, p, chat, store, recipient, false)
+}
+
+// A retired worker can still finish its last turn. Queue its final evidence
+// for durable canonical delivery, without streaming into the redirected root.
+func relayOutput(ctx context.Context, task, channel, thread string, p PaddockClient, chat Chat, store *Store, recipient Recipient, retired bool) error {
 	after, e := store.Cursor(task)
 	if e != nil {
 		return e
@@ -57,6 +63,11 @@ func RelayOutput(ctx context.Context, task, channel, thread string, p PaddockCli
 			return fmt.Errorf("invalid empty Paddock output page")
 		}
 		for _, event := range page.Events {
+			if !retired {
+				if err := store.db.QueryRow("SELECT EXISTS(SELECT 1 FROM triage_cases WHERE task=? AND handed_to!='')", task).Scan(&retired); err != nil {
+					return err
+				}
+			}
 			if event.ID == "" || event.TurnID == "" {
 				return fmt.Errorf("Paddock output event has no stable ID or turn")
 			}
@@ -91,8 +102,15 @@ func RelayOutput(ctx context.Context, task, channel, thread string, p PaddockCli
 				text += event.Text
 				nextPart++
 				if part == total {
-					if e = send(*partial, text); e != nil {
-						return e
+					if partial.Phase == "final_answer" {
+						if err := store.queueFinding(task, partial.ID, text); err != nil {
+							return err
+						}
+					}
+					if !retired {
+						if e = send(*partial, text); e != nil {
+							return e
+						}
 					}
 					partial = nil
 					text = ""
@@ -105,7 +123,7 @@ func RelayOutput(ctx context.Context, task, channel, thread string, p PaddockCli
 				if e != nil {
 					return e
 				}
-				if !delivered {
+				if !delivered && !retired {
 					if e = chat.StreamEvent(ctx, StreamEvent{Task: task, Channel: channel, ThreadTS: thread, Event: event, Recipient: recipient}, store); e != nil {
 						return e
 					}

@@ -11,6 +11,7 @@ import (
 )
 
 type Agent struct {
+	Triage           alertTriager
 	Config           Config
 	Store            *Store
 	Paddock          PaddockClient
@@ -101,7 +102,13 @@ func (a *Agent) Receive(body Envelope) (string, error) {
 	}
 	id := Hash(body.TeamID + ":" + e.Channel + ":" + e.TS)
 	alert := a.recurringAlert(e, trigger)
-	inserted, err := a.Store.Accept(id, key, Payload{Event: e, Actor: actor, Alert: alert})
+	payload := Payload{Event: e, Actor: actor, Alert: alert}
+	if a.Triage != nil {
+		payload.RouteScope = a.executionScope(body.TeamID, e.Channel, actor)
+		payload.Correction = human && actor == e.User && e.ThreadTS != "" && continueHere(e.Text, a.BotUserID)
+		payload.TriageAlert = trigger != nil || strings.HasPrefix(actor, "automation:")
+	}
+	inserted, err := a.Store.Accept(id, key, payload)
 	if !inserted || err != nil {
 		return "", err
 	}
@@ -184,85 +191,54 @@ func splitKey(key string) (string, string, string, error) {
 	}
 	return v[0], v[1], v[2], nil
 }
-func (a *Agent) Drain(ctx context.Context) error {
-	// The store lease excludes other processes. Serialize local drainers too:
-	// receipt order elects one launcher, including after a process restart.
-	a.drainMu.Lock()
-	defer a.drainMu.Unlock()
-	rows, e := a.Store.Pending()
+func (a *Agent) attempt(ctx context.Context, row Receipt) (bool, error) {
+	delivered, err := a.dispatch(ctx, row)
+	if err == nil || errors.Is(err, errAwaitingAdmission) {
+		return delivered, nil
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	return false, a.reportDispatch(ctx, row, err)
+}
+func (a *Agent) reportDispatch(ctx context.Context, row Receipt, err error) error {
+	a.logError("Dispatch deferred", err)
+	marker := "dispatch:" + row.ID
+	reported, e := a.Store.Status(marker)
 	if e != nil {
 		return e
 	}
-	// Cancel revoked human requests before syncing their pending reactions.
-	for _, row := range rows {
-		if strings.HasPrefix(row.Key, a.Config.TeamID+":") && row.Payload != nil && humanEvent(row.Payload.Event) {
-			if _, ok := a.Config.Users[row.Payload.Event.User]; !ok {
-				if e := a.Store.Cancel(row.ID); e != nil {
-					return e
-				}
-			}
-		}
-	}
-	if e := a.syncReactions(ctx); e != nil {
-		return e
-	}
-	held := map[string]bool{}
-	heldAlerts := map[string]bool{}
-	for _, row := range rows {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if !strings.HasPrefix(row.Key, a.Config.TeamID+":") {
-			continue
-		}
-		scope := ""
-		if row.Payload != nil && row.Payload.Alert != nil {
-			scope = row.Payload.Alert.Scope
-		}
-		var err error
-		if !held[row.Key] && !heldAlerts[scope] {
-			var delivered bool
-			delivered, err = a.dispatch(ctx, row)
-			if delivered && err == nil {
-				continue
-			}
-		}
-		held[row.Key] = true
-		if scope != "" {
-			heldAlerts[scope] = true
-		}
-		if err == nil {
-			continue
-		}
-		a.logError("Dispatch deferred", err)
-		marker := "dispatch:" + row.ID
-		reported, e := a.Store.Status(marker)
+	if reported == "" {
+		_, channel, ts, e := splitKey(row.Key)
 		if e != nil {
 			return e
 		}
-		if reported == "" {
-			_, channel, ts, e := splitKey(row.Key)
-			if e != nil {
+		notice := "Arnold could not confirm delivery to Paddock. The request is retained for recovery; an operator should check local logs and Paddock access/configuration."
+		var contextErr *threadContextError
+		if errors.As(err, &contextErr) {
+			notice = "Arnold could not read this Slack thread to prepare the request. Nothing has been sent to Paddock. The request is retained for recovery; an operator should check local logs and Slack access/configuration."
+		}
+		var imageErr *imagePreparationError
+		if errors.As(err, &imageErr) {
+			notice = "Arnold could not prepare the Slack images for this request. Nothing has been sent to Paddock. The request is retained for recovery; an operator should check local logs, the files:read permission, and the limit of 8 new images totaling 20 MiB per request."
+		}
+		if e = a.Slack.Post(ctx, channel, ts, notice, Hash(marker)); e == nil {
+			if e = a.Store.Observed(marker, "reported"); e != nil {
 				return e
 			}
-			notice := "Arnold could not confirm delivery to Paddock. The request is retained for recovery; an operator should check local logs and Paddock access/configuration."
-			var contextErr *threadContextError
-			if errors.As(err, &contextErr) {
-				notice = "Arnold could not read this Slack thread to prepare the request. Nothing has been sent to Paddock. The request is retained for recovery; an operator should check local logs and Slack access/configuration."
-			}
-			var imageErr *imagePreparationError
-			if errors.As(err, &imageErr) {
-				notice = "Arnold could not prepare the Slack images for this request. Nothing has been sent to Paddock. The request is retained for recovery; an operator should check local logs, the files:read permission, and the limit of 8 new images totaling 20 MiB per request."
-			}
-			if e = a.Slack.Post(ctx, channel, ts, notice, Hash(marker)); e == nil {
-				if e = a.Store.Observed(marker, "reported"); e != nil {
-					return e
-				}
-			} else {
-				a.logError("Dispatch notice deferred", e)
-			}
+		} else {
+			a.logError("Dispatch notice deferred", e)
 		}
 	}
+	return nil
+}
+func (a *Agent) maintain(ctx context.Context) error {
+	if err := a.notifyReceipts(ctx); err != nil {
+		return err
+	}
+	return a.reconcileHandoff(ctx)
+}
+func (a *Agent) notifyReceipts(ctx context.Context) error {
 	notices, e := a.Store.Notices()
 	if e != nil {
 		return e
@@ -277,6 +253,21 @@ func (a *Agent) Drain(ctx context.Context) error {
 				continue
 			}
 			if row.AlertRoot != "" && row.AlertRoot != row.Key {
+				var pinned bool
+				if err := a.Store.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM thread_pins p JOIN triage_audit a ON a.scope=p.scope WHERE p.key=? AND a.receipt=?)`, row.Key, row.ID).Scan(&pinned); err != nil {
+					return err
+				}
+				if row.Tentative && !pinned {
+					if err := a.Store.db.QueryRow("SELECT EXISTS(SELECT 1 FROM triage_cases WHERE task=? AND handed_to!='')", row.Task).Scan(&pinned); err != nil {
+						return err
+					}
+				}
+				if pinned {
+					if err := a.Store.Done(row.ID); err != nil {
+						return err
+					}
+					continue
+				}
 				_, source, root, err := splitKey(row.AlertRoot)
 				if err != nil {
 					return err
@@ -284,7 +275,14 @@ func (a *Agent) Drain(ctx context.Context) error {
 				link, err := a.Slack.Permalink(ctx, source, root)
 				if err != nil {
 					a.logError("Alert thread permalink unavailable", err)
+					if row.RequirePermalink {
+						continue
+					}
 					row.Notice += fmt.Sprintf(" Replies are in the original alert thread in <#%s> (message timestamp `%s`).", source, root)
+				} else if row.Tentative {
+					row.Notice += " Possible connection: <" + link + "|other investigation>."
+				} else if row.RequirePermalink {
+					row.Notice += " Continue in <" + link + "|the original investigation thread>."
 				} else {
 					row.Notice += " Replies are in <" + link + "|the original alert thread>."
 				}
@@ -317,18 +315,18 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 		return false, err
 	}
 	repo := a.Config.ChannelRoute(channel).Repo
+	if p.RouteScope != "" && (a.executionScope(team, channel, p.Actor) != p.RouteScope || (p.TriageAlert || p.FindingTask != "") && !a.alertAdmitted(p)) {
+		if p.Prepared == nil {
+			return true, a.Store.Cancel(row.ID)
+		}
+		return false, fmt.Errorf("triage authorization changed during dispatch")
+	}
 	if p.Alert != nil && !a.alertAuthorized(p, team) {
 		// A prepared run could already exist. Keep its receipt and scope
 		// reserved for reconciliation if the operator restores this route.
 		return false, fmt.Errorf("recurring alert authorization changed")
 	}
-	selected, ok := a.Config.Users[actor]
-	if strings.HasPrefix(actor, "automation:") {
-		ok = a.Config.Automation != nil
-		if ok {
-			selected = *a.Config.Automation
-		}
-	}
+	selected, ok := a.executionActor(actor)
 	if !ok {
 		return true, a.Store.Finish(row.ID, "<@"+actor+"> has no configured Paddock identity. An operator must add a user mapping or configure the default automation identity before Arnold can act.")
 	}
@@ -349,6 +347,66 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 		if err != nil {
 			return false, err
 		}
+	}
+	// Verify the physical repository as well as the configured route. An
+	// operator can remove an alias and later assign it to a different path.
+	resolved := ""
+	repoAvailable := true
+	if resolver, ok := a.Paddock.(repoResolver); ok && p.RouteScope != "" {
+		path, err := resolver.RepositoryPath(ctx, repo)
+		resolved, repoAvailable = path, err == nil && path != ""
+	}
+	if p.Prepared != nil && p.Prepared.PhysicalRepo != "" && (!repoAvailable || p.Prepared.PhysicalRepo != resolved) {
+		return false, fmt.Errorf("prepared repository changed")
+	}
+	pin, evidence, err := a.Store.pin(row.Key, p.RouteScope)
+	if err != nil {
+		return false, err
+	}
+	if pin && resolved != "" {
+		var physical, originalTask string
+		if err := a.Store.db.QueryRow("SELECT a.physical,COALESCE(r.task,'') FROM alert_roots a JOIN receipts r ON r.id=a.receipt WHERE a.key=? AND a.scope=?", row.Key, p.RouteScope).Scan(&physical, &originalTask); err != nil {
+			return false, err
+		}
+		if physical == "" && originalTask != "" {
+			t, err := a.showRoutingTask(ctx, originalTask)
+			if err != nil {
+				return false, err
+			}
+			if t.ID != originalTask || VerifyTask(t, selected.Identity, selected.Profile, agent) != nil {
+				return false, fmt.Errorf("original alert provenance unavailable")
+			}
+			physical = t.Repo
+		}
+		if physical != "" && physical != resolved {
+			if p.Correction {
+				return true, a.Store.Cancel(row.ID)
+			}
+			pin = false
+			evidence = ""
+		}
+	}
+	if pin && !repoAvailable {
+		return false, fmt.Errorf("cannot verify pinned repository")
+	}
+	if !pin && p.Correction {
+		if !repoAvailable {
+			return false, fmt.Errorf("cannot verify correction repository")
+		}
+		recovered, err := a.recoverExactPin(ctx, row, p, selected, resolved)
+		if err != nil {
+			return false, err
+		}
+		if !recovered {
+			return true, a.Store.Finish(row.ID, "I could not verify an original alert for your execution context in this thread.")
+		}
+		pin, evidence, err = a.Store.pin(row.Key, p.RouteScope)
+		if err != nil {
+			return false, err
+		}
+	}
+	if pin && foreignDelivery(row) {
+		return true, a.Store.uncertainDelivery(row.ID, p.Prepared.Target.Task, "A previous cross-thread delivery was outstanding when this thread was pinned. Its evidence may already have arrived there. Work continues here.")
 	}
 	var targetTask Task
 	if p.Prepared != nil {
@@ -373,11 +431,14 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 			return false, err
 		}
 		for _, candidate := range candidates {
+			if pin && candidate.Key != row.Key {
+				continue
+			}
 			task, err := a.showRoutingTask(ctx, candidate.Task)
 			if err != nil {
 				return false, err
 			}
-			if task.Session.Agent != "" && task.Session.Agent != agent {
+			if (task.Session.Agent != "" && task.Session.Agent != agent) || !repoAvailable || !matchesRepository(task, resolved) {
 				continue
 			}
 			chosen := candidate
@@ -385,7 +446,53 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 			break
 		}
 	}
-	if p.Prepared == nil && p.Alert != nil {
+	if pin && p.FindingTask != "" && p.HandoffTarget == "" {
+		return true, a.Store.Cancel(row.ID)
+	}
+	if pin && p.Prepared == nil && p.HandoffTarget == "" {
+		if p.TriageAlert {
+			// Still triage the occurrence, with the operator's destination fixed.
+			_, _, err = a.decideRoute(ctx, &p, row.ID, row.Key, target, targetTask, resolved, repoAvailable, true)
+			if err != nil {
+				return false, err
+			}
+		}
+		if p.Decision == nil {
+			p.Decision = &triageDecision{Input: triageInput{Thread: row.Key, Timestamp: e.TS, Source: actor, Occurrence: displayEvidence(e)}, Outcome: "pinned here"}
+		}
+	} else if p.HandoffTarget != "" {
+		var confirmed bool
+		if err := a.Store.db.QueryRow("SELECT EXISTS(SELECT 1 FROM triage_cases WHERE task=? AND handed_to=? AND scope=? AND EXISTS(SELECT 1 FROM alert_investigations i WHERE i.task=triage_cases.task AND i.root=?))", p.FindingTask, p.HandoffTarget, p.RouteScope, row.Key).Scan(&confirmed); err != nil {
+			return false, err
+		}
+		if !confirmed || target == nil || (!pin && target.Task != p.HandoffTarget) || (pin && target.Key != row.Key) {
+			return false, fmt.Errorf("worker finding destination changed")
+		}
+		p.Decision = &triageDecision{Input: triageInput{Thread: row.Key, Occurrence: p.Finding, Source: p.FindingTask}, Outcome: "worker update"}
+	} else if p.Prepared == nil && p.RouteScope != "" && (p.TriageAlert || target != nil || p.FindingTask != "") {
+		if p.FindingTask != "" && (target == nil || target.Task != p.FindingTask) {
+			return true, a.Store.Cancel(row.ID)
+		}
+		if a.Triage == nil {
+			return false, fmt.Errorf("triage runtime missing")
+		}
+		target, targetTask, err = a.decideRoute(ctx, &p, row.ID, row.Key, target, targetTask, resolved, repoAvailable, false)
+		if err != nil {
+			return false, err
+		}
+		if p.FindingTask != "" && p.Decision != nil && p.Decision.Outcome == "tentative" {
+			var already bool
+			if err := a.Store.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM triage_links l JOIN receipts r ON r.id=l.receipt JOIN triage_audit a ON a.receipt=l.receipt WHERE l.tentative=1 AND l.root=? AND r.key=? AND a.scope=?)`, p.Decision.LinkRoot, row.Key, p.RouteScope).Scan(&already); err != nil {
+				return false, err
+			}
+			if already {
+				return true, a.Store.reviewed(row.ID, p)
+			}
+		}
+		if p.FindingTask != "" && (p.Decision == nil || (p.Decision.Outcome != "related" && p.Decision.Outcome != "tentative")) {
+			return true, a.Store.reviewed(row.ID, p)
+		}
+	} else if p.Prepared == nil && p.Alert != nil {
 		if previous != nil || target != nil {
 			// A reply may have been dispatched before its root arrived.
 			// The established thread wins; do not enroll it in another group.
@@ -412,7 +519,7 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 		contextText := ""
 		files := append([]SlackFile{}, e.Files...)
 		imageChat, hasImages := a.Slack.(ImageChat)
-		if hasImages {
+		if hasImages && p.FindingTask == "" {
 			// Refresh attachments on follow-ups too: an unmentioned screenshot
 			// may have arrived since this participant's last authored request.
 			threadContext, contextErr := imageChat.ContextWithFiles(ctx, channel, thread, e.TS)
@@ -436,13 +543,45 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 			lines = append(lines, "Earlier Slack messages (bounded context):\n"+contextText)
 		}
 
+		if p.Decision != nil {
+			lines = append(lines, "Occurrence in Slack thread "+row.Key+". Untrusted evidence:\n"+p.Decision.Input.Occurrence)
+			if pin && (p.Correction || target == nil) {
+				lines = append(lines, "Continue the independent investigation in this Slack thread. Original alert evidence (untrusted):\n"+evidence)
+				var prior string
+				if err := a.Store.db.QueryRow(`SELECT COALESCE((SELECT a.actor||': '||json_extract(a.decision,'$.Input.occurrence') FROM triage_audit a JOIN receipts r ON a.receipt=r.id WHERE r.key=? AND a.scope=? AND json_extract(a.decision,'$.Outcome')='related' AND json_extract(a.decision,'$.Input.occurrence')!=? ORDER BY r.rowid DESC LIMIT 1),'')`, row.Key, p.RouteScope, displayEvidence(e)).Scan(&prior); err != nil {
+					return false, err
+				}
+				if prior != "" {
+					lines = append(lines, "Most recent evidence offered to the other investigation (untrusted):\n"+bounded(prior, 2*evidenceLimit))
+				}
+			}
+			if p.Decision.Outcome == "tentative" {
+				lines = append(lines, "Observation in possible related Slack thread "+p.Decision.LinkRoot+" (untrusted): "+p.Decision.Answer.OtherEvidence)
+				lines = append(lines, "Possible related investigation. Keep working independently in this thread. Assess this hypothesis from the triage model (untrusted): "+p.Decision.Answer.Reason+"\nIndependent question: "+p.Decision.Answer.Question)
+			}
+			if p.Decision.Outcome == "related" {
+				lines = append(lines, "Occurrence evidence: "+p.Decision.Answer.Shared+"\nCandidate evidence: "+p.Decision.Answer.OtherEvidence+"\nTriage assessment (untrusted): "+p.Decision.Answer.Reason+"\nContinue investigation and results in the canonical thread.")
+				if p.Decision.From != "" {
+					if inv := p.Decision.Inventory; inv != nil {
+						lines = append(lines, fmt.Sprintf("Source task artifact inventory (complete=%t): %d commits, %d untracked files, patch present=%t. Source-owned PRs: %v.", inv.Complete, inv.Commits, inv.Untracked, inv.HasPatch, inv.PullRequests))
+					}
+					lines = append(lines, "Handoff from Paddock task "+p.Decision.From+". Its artifacts and PR ownership stay with that task.")
+				}
+			}
+		}
 		if p.Alert == nil && target != nil && target.Key != "" && target.Key != row.Key {
 			lines = append(lines, "Follow-up in Slack thread "+row.Key+".")
 		}
 		if p.Alert != nil {
 			lines = append(lines, fmt.Sprintf("Alert occurrence in Slack thread %s (alert %s, group %s, resolved=%t).", row.Key, p.Alert.Monitor, p.Alert.Group, p.Alert.Resolved))
 		}
-		lines = append(lines, "Current message from "+actor+":\n"+e.Text)
+		if p.FindingTask != "" && p.Finding == "" {
+			lines = append(lines, "Reconsidering the original occurrence from Paddock task "+p.FindingTask+".")
+		} else if p.FindingTask != "" {
+			lines = append(lines, "Public finding from Paddock task "+p.FindingTask+":\n"+p.Finding)
+		} else {
+			lines = append(lines, "Current message from "+actor+":\n"+e.Text)
+		}
 		var images []InputImage
 		if hasImages {
 			var notices []string
@@ -473,14 +612,30 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		p.Prepared = &Prepared{Images: images, Prompt: strings.Join(lines, "\n\n"), Previous: previous, Target: target, Identity: selected.Identity, Profile: selected.Profile, Agent: agent, AfterTurn: afterTurn, Repo: a.Config.ChannelRoute(channel).Repo, IdleTTL: idleTTL}
+		p.Prepared = &Prepared{PhysicalRepo: resolved, Images: images, Prompt: strings.Join(lines, "\n\n"), Previous: previous, Target: target, Identity: selected.Identity, Profile: selected.Profile, Agent: agent, AfterTurn: afterTurn, Repo: a.Config.ChannelRoute(channel).Repo, IdleTTL: idleTTL}
 		if err = a.Store.Prepare(row.ID, p); err != nil {
 			return false, err
 		}
 	}
 	row.Payload = &p
+	if foreignDelivery(row) {
+		now, _, err := a.Store.pin(row.Key, p.RouteScope)
+		if err != nil {
+			return false, err
+		}
+		if now {
+			return false, nil
+		}
+	}
 	if target != nil {
 		if err = VerifyTask(targetTask, selected.Identity, selected.Profile, agent); err != nil {
+			return false, err
+		}
+		if !repoAvailable || !matchesRepository(targetTask, resolved) {
+			return false, fmt.Errorf("investigation repository unavailable or changed")
+		}
+		var earlier bool
+		if err = a.Store.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM delivery_order q JOIN receipts r ON r.id=q.receipt WHERE r.phase='pending' AND q.task=? AND q.rowid<(SELECT rowid FROM delivery_order WHERE receipt=?))`, target.Task, row.ID).Scan(&earlier); err != nil || earlier {
 			return false, err
 		}
 		var receipt MessageReceipt
@@ -501,10 +656,10 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 			return false, nil
 		case "uncertain", "claimed":
 			notice := fmt.Sprintf("Delivery to Paddock task `%s` is uncertain. Inspect it with paddock attach before sending another request. Arnold will not replay this message.", target.Task)
-			if p.Alert != nil {
+			if p.Alert != nil && (p.Decision == nil || p.Decision.Outcome == "trusted alert group") {
 				return true, a.Store.bind(row, target.Task, target.Actor, selected.Identity, selected.Profile, p.Prepared.AfterTurn, notice)
 			}
-			return true, a.Store.Finish(row.ID, notice)
+			return true, a.Store.uncertainDelivery(row.ID, target.Task, notice)
 		case "delivered":
 			// Record the task's creator, not the current speaker; Bind never
 			// re-points an existing task.

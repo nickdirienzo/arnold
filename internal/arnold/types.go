@@ -147,18 +147,63 @@ func (c Config) Validate() error {
 	return nil
 }
 
+// Display fields from the unmodified Slack message. Interactive values, private
+// file URLs and message metadata are never passed to the routing model.
+// Slack uses a string for rich-text leaves and a text object for buttons.
+type slackDisplayText string
+
+func (s *slackDisplayText) UnmarshalJSON(b []byte) error {
+	var value string
+	if len(b) > 0 && b[0] == '{' {
+		var item struct {
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(b, &item); err != nil {
+			return err
+		}
+		value = item.Text
+	} else if err := json.Unmarshal(b, &value); err != nil {
+		return err
+	}
+	*s = slackDisplayText(value)
+	return nil
+}
+
+type AlertText struct {
+	Text     slackDisplayText `json:"text"`
+	Type     string           `json:"type"`
+	Elements []AlertText      `json:"elements,omitempty"`
+}
+type AlertBlock struct {
+	Text     *AlertText  `json:"text,omitempty"`
+	Fields   []AlertText `json:"fields,omitempty"`
+	Elements []AlertText `json:"elements,omitempty"`
+}
+type AlertAttachment struct {
+	Title    string `json:"title,omitempty"`
+	Text     string `json:"text,omitempty"`
+	Fallback string `json:"fallback,omitempty"`
+	Pretext  string `json:"pretext,omitempty"`
+	Fields   []struct {
+		Title string `json:"title"`
+		Value string `json:"value"`
+	} `json:"fields,omitempty"`
+	Blocks []AlertBlock `json:"blocks,omitempty"`
+}
 type Event struct {
-	Type     string      `json:"type"`
-	Channel  string      `json:"channel"`
-	TS       string      `json:"ts"`
-	ThreadTS string      `json:"thread_ts,omitempty"`
-	User     string      `json:"user,omitempty"`
-	Text     string      `json:"text,omitempty"`
-	BotID    string      `json:"bot_id,omitempty"`
-	AppID    string      `json:"app_id,omitempty"`
-	Subtype  string      `json:"subtype,omitempty"`
-	Hidden   bool        `json:"hidden,omitempty"`
-	Files    []SlackFile `json:"files,omitempty"`
+	Blocks      []AlertBlock      `json:"blocks,omitempty"`
+	Attachments []AlertAttachment `json:"attachments,omitempty"`
+	Type        string            `json:"type"`
+	Channel     string            `json:"channel"`
+	TS          string            `json:"ts"`
+	ThreadTS    string            `json:"thread_ts,omitempty"`
+	User        string            `json:"user,omitempty"`
+	Text        string            `json:"text,omitempty"`
+	BotID       string            `json:"bot_id,omitempty"`
+	AppID       string            `json:"app_id,omitempty"`
+	Subtype     string            `json:"subtype,omitempty"`
+	Hidden      bool              `json:"hidden,omitempty"`
+	Files       []SlackFile       `json:"files,omitempty"`
 }
 type Envelope struct {
 	TeamID string `json:"team_id"`
@@ -172,24 +217,33 @@ type Binding struct {
 	Profile  string `json:"profile"`
 }
 type Prepared struct {
-	Images    []InputImage `json:"images,omitempty"`
-	Prompt    string       `json:"prompt"`
-	Previous  *Binding     `json:"previous"`
-	Target    *Binding     `json:"target"`
-	Identity  string       `json:"identity"`
-	Profile   string       `json:"profile"`
-	Agent     string       `json:"agent"`
-	AfterTurn string       `json:"afterTurn"`
-	Repo      string       `json:"repo"`
-	IdleTTL   string       `json:"idleTtl,omitempty"`
+	PhysicalRepo string       `json:"physicalRepo,omitempty"`
+	Images       []InputImage `json:"images,omitempty"`
+	Prompt       string       `json:"prompt"`
+	Previous     *Binding     `json:"previous"`
+	Target       *Binding     `json:"target"`
+	Identity     string       `json:"identity"`
+	Profile      string       `json:"profile"`
+	Agent        string       `json:"agent"`
+	AfterTurn    string       `json:"afterTurn"`
+	Repo         string       `json:"repo"`
+	IdleTTL      string       `json:"idleTtl,omitempty"`
 }
 type Payload struct {
-	Alert    *alertOccurrence `json:"alert,omitempty"`
-	Event    Event            `json:"event"`
-	Actor    string           `json:"actor"`
-	Prepared *Prepared        `json:"prepared,omitempty"`
+	Correction    bool             `json:"correction,omitempty"`
+	RouteScope    string           `json:"routeScope,omitempty"`
+	TriageAlert   bool             `json:"triageAlert,omitempty"`
+	HandoffTarget string           `json:"handoffTarget,omitempty"`
+	FindingTask   string           `json:"findingTask,omitempty"`
+	Finding       string           `json:"finding,omitempty"`
+	Decision      *triageDecision  `json:"decision,omitempty"`
+	Alert         *alertOccurrence `json:"alert,omitempty"`
+	Event         Event            `json:"event"`
+	Actor         string           `json:"actor"`
+	Prepared      *Prepared        `json:"prepared,omitempty"`
 }
 type Receipt struct {
+	RequirePermalink, Tentative             bool
 	ID, Key, Phase, Task, Notice, AlertRoot string
 	Payload                                 *Payload
 }
@@ -203,7 +257,23 @@ type IdleCheckpoint struct {
 	DrainConfirmed bool   `json:"drain_confirmed"`
 	PaneClosed     bool   `json:"pane_closed"`
 }
+type modelSandbox struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Ready  bool   `json:"ready"`
+	Config struct {
+		Gateway   string            `json:"gateway"`
+		Workspace string            `json:"workspace"`
+		Providers map[string]string `json:"agent_providers"`
+	} `json:"config"`
+}
 type Task struct {
+	Launcher struct {
+		Model string `json:"model"`
+	} `json:"launcher"`
+	OpenShell          *modelSandbox   `json:"openshell,omitempty"`
+	Repo               string          `json:"repo"`
+	Prompt             string          `json:"prompt"`
 	Idle               *IdleCheckpoint `json:"idle,omitempty"`
 	WorkspaceRemovedAt string          `json:"workspace_removed_at,omitempty"`
 	Archive            struct {
@@ -215,11 +285,14 @@ type Task struct {
 	Blocked    bool   `json:"blocked"`
 	IdleTTL    string `json:"idle_ttl,omitempty"`
 	Provenance struct {
-		Identity    string `json:"identity"`
-		Launcher    string `json:"launcher,omitempty"`
-		Profile     string `json:"profile"`
-		Requester   string `json:"requester"`
-		GitHubActor string `json:"github_actor"`
+		Identity        string            `json:"identity"`
+		Launcher        string            `json:"launcher,omitempty"`
+		Profile         string            `json:"profile"`
+		Requester       string            `json:"requester"`
+		RequesterSource string            `json:"requester_source"`
+		ExternalID      string            `json:"external_id"`
+		Context         map[string]string `json:"context"`
+		GitHubActor     string            `json:"github_actor"`
 	} `json:"provenance"`
 	Session struct {
 		Generation     int    `json:"generation,omitempty"`
