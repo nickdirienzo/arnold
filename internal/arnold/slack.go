@@ -489,3 +489,18 @@ func (s *Slack) StreamStatus(ctx context.Context, task, channel, status string, 
 	}
 	return nil
 }
+
+func (s *Slack) AlertRoot(ctx context.Context, channel, ts string) (Event, error) {
+	var page struct {
+		Messages []Event `json:"messages"`
+	}
+	if err := s.API(ctx, "conversations.replies", map[string]any{"channel": channel, "ts": ts, "limit": 1}, false, &page); err != nil {
+		return Event{}, err
+	}
+	if len(page.Messages) != 1 || page.Messages[0].TS != ts {
+		return Event{}, fmt.Errorf("original alert unavailable")
+	}
+	event := page.Messages[0]
+	event.Channel = channel
+	return event, nil
+}

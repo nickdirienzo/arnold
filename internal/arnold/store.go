@@ -61,6 +61,17 @@ func OpenStore(path string) (s *Store, err error) {
  CREATE TABLE IF NOT EXISTS bindings (key TEXT,actor TEXT,identity TEXT,profile TEXT,task TEXT,PRIMARY KEY(key,actor,identity,profile));
  CREATE TABLE IF NOT EXISTS alert_investigations (
  task TEXT PRIMARY KEY, scope TEXT NOT NULL, root TEXT NOT NULL, repo TEXT NOT NULL, latest INTEGER NOT NULL, open INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS triage_cases(task TEXT PRIMARY KEY,scope TEXT NOT NULL,original TEXT NOT NULL,source TEXT NOT NULL,
+ recent TEXT NOT NULL DEFAULT '',finding TEXT NOT NULL DEFAULT '',updated INTEGER NOT NULL DEFAULT (unixepoch()),handed_to TEXT NOT NULL DEFAULT '',
+ cleanup TEXT NOT NULL DEFAULT '',stop_receipt TEXT NOT NULL DEFAULT '',next_check INTEGER NOT NULL DEFAULT 0);
+ CREATE INDEX IF NOT EXISTS triage_scope_time ON triage_cases(scope,updated);
+ CREATE TABLE IF NOT EXISTS alert_roots(key TEXT,scope TEXT,receipt TEXT,actor TEXT,evidence TEXT,physical TEXT NOT NULL DEFAULT '',PRIMARY KEY(key,scope));
+ CREATE TABLE IF NOT EXISTS thread_pins(key TEXT,scope TEXT,receipt TEXT,PRIMARY KEY(key,scope,receipt));
+ CREATE TABLE IF NOT EXISTS triage_waits(receipt TEXT PRIMARY KEY,dependency TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS delivery_order(receipt TEXT PRIMARY KEY,task TEXT NOT NULL);
+ CREATE INDEX IF NOT EXISTS delivery_task ON delivery_order(task);
+ CREATE TABLE IF NOT EXISTS triage_links(receipt TEXT PRIMARY KEY,root TEXT NOT NULL,tentative INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS triage_audit(receipt TEXT PRIMARY KEY,scope TEXT NOT NULL,actor TEXT NOT NULL,decision TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS alert_scope_time ON alert_investigations(scope,latest);
  CREATE UNIQUE INDEX IF NOT EXISTS open_alert_scope ON alert_investigations(scope) WHERE open=1;
  CREATE TABLE IF NOT EXISTS task_images (task TEXT,file_id TEXT,PRIMARY KEY(task,file_id));
@@ -75,7 +86,17 @@ func OpenStore(path string) (s *Store, err error) {
  CREATE UNIQUE INDEX IF NOT EXISTS access_card_revision ON access_cards(key,task,request,revision);
  CREATE INDEX IF NOT EXISTS access_card_token ON access_cards(token_hash);
  CREATE TABLE IF NOT EXISTS access_actions (id TEXT PRIMARY KEY,card TEXT NOT NULL UNIQUE,task TEXT NOT NULL,request TEXT NOT NULL,payload TEXT NOT NULL,phase TEXT NOT NULL DEFAULT 'pending',result TEXT NOT NULL DEFAULT '',error TEXT NOT NULL DEFAULT '');
+ CREATE TRIGGER IF NOT EXISTS settle_delivery_order AFTER UPDATE OF phase ON receipts
+ WHEN OLD.phase='pending' AND NEW.phase!='pending' BEGIN
+ DELETE FROM delivery_order WHERE receipt=NEW.id;
+ END;
  CREATE INDEX IF NOT EXISTS receipts_task ON receipts(task);
+ INSERT OR IGNORE INTO alert_roots(key,scope,receipt,actor,evidence)
+ SELECT r.key,a.scope,r.id,a.actor,json_extract(a.decision,'$.Input.occurrence') FROM triage_audit a JOIN receipts r ON r.id=a.receipt
+ WHERE json_extract(a.decision,'$.Input.finding_task') IS NULL AND r.key=json_extract(a.decision,'$.Input.thread') AND r.key LIKE '%:'||json_extract(a.decision,'$.Input.message_ts')
+ ORDER BY r.rowid;
+ INSERT OR IGNORE INTO delivery_order SELECT id,json_extract(payload,'$.prepared.target.task') FROM receipts
+ WHERE phase='pending' AND json_extract(payload,'$.prepared.target.task') IS NOT NULL ORDER BY rowid;
  INSERT OR IGNORE INTO bindings SELECT key,actor,identity,profile,task FROM threads;
  CREATE TABLE IF NOT EXISTS thread_tasks (key TEXT NOT NULL,task TEXT NOT NULL,actor TEXT NOT NULL,identity TEXT NOT NULL,profile TEXT NOT NULL,PRIMARY KEY(key,task));
  INSERT OR IGNORE INTO thread_tasks(key,task,actor,identity,profile) SELECT key,task,actor,identity,profile FROM bindings WHERE task IS NOT NULL AND task!='' ORDER BY rowid;`)
@@ -140,7 +161,7 @@ func (s *Store) Binding(key, actor, identity, profile string) (*Binding, error) 
 func (s *Store) Conversations(key, identity, profile, repo string) ([]Binding, error) {
 	rows, e := s.db.Query(`SELECT COALESCE(i.root,b.key),b.task,b.actor,b.identity,b.profile FROM thread_tasks b
  LEFT JOIN alert_investigations i ON i.task=b.task
- WHERE b.key=? AND b.identity=? AND b.profile=? AND (i.task IS NULL OR i.repo=?)
+ WHERE b.key=? AND b.identity=? AND b.profile=? AND (i.task IS NULL OR i.repo=?) AND NOT EXISTS(SELECT 1 FROM triage_cases c WHERE c.task=b.task AND c.handed_to!='')
  ORDER BY COALESCE((SELECT MIN(r.rowid) FROM receipts r WHERE r.task=b.task AND r.key=b.key),9223372036854775807),b.task`, key, identity, profile, repo)
 	if e != nil {
 		return nil, e
@@ -181,6 +202,16 @@ func (s *Store) Accept(id, key string, p Payload) (inserted bool, err error) {
 		}
 		inserted = n > 0
 		if inserted {
+			if p.TriageAlert && (p.Event.ThreadTS == "" || p.Event.ThreadTS == p.Event.TS) {
+				if _, e = tx.Exec("INSERT OR IGNORE INTO alert_roots(key,scope,receipt,actor,evidence) VALUES(?,?,?,?,?)", key, p.RouteScope, id, p.Actor, displayEvidence(p.Event)); e != nil {
+					return e
+				}
+			}
+			if p.Correction {
+				if _, e = tx.Exec("INSERT OR IGNORE INTO thread_pins SELECT key,scope,? FROM alert_roots WHERE key=? AND scope=?", id, key, p.RouteScope); e != nil {
+					return e
+				}
+			}
 			_, e = tx.Exec("INSERT INTO message_reactions(receipt,channel,ts) VALUES(?,?,?)", id, p.Event.Channel, p.Event.TS)
 		}
 		return e
@@ -192,11 +223,48 @@ func (s *Store) Prepare(id string, p Payload) error {
 	if e != nil {
 		return e
 	}
-	_, e = s.db.Exec("UPDATE receipts SET payload=? WHERE id=?", string(b), id)
-	return e
+	return s.tx(func(tx *sql.Tx) error {
+		if _, err := tx.Exec("UPDATE alert_roots SET physical=? WHERE receipt=? AND physical=''", p.Prepared.PhysicalRepo, id); err != nil {
+			return err
+		}
+		if d := p.Decision; d != nil && d.Outcome == "related" {
+			// Compare and reserve both ends before any external side effect.
+			// An in-flight merge cannot acquire a new alias or transfer an
+			// investigation which already owns another root.
+			var eligible bool
+			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM alert_investigations i WHERE i.task=? AND i.open=1)
+			AND NOT EXISTS(SELECT 1 FROM receipts WHERE phase='pending' AND json_extract(payload,'$.decision.From')=? AND json_extract(payload,'$.prepared') IS NOT NULL)
+			AND NOT EXISTS(SELECT 1 FROM thread_pins WHERE key=(SELECT key FROM receipts WHERE id=?) AND scope=?)
+			AND (?='' OR (EXISTS(SELECT 1 FROM triage_cases WHERE task=? AND handed_to='') AND
+			NOT EXISTS(SELECT 1 FROM thread_tasks b JOIN alert_investigations i USING(task) WHERE b.task=? AND b.key!=i.root)
+			AND NOT EXISTS(SELECT 1 FROM delivery_order q JOIN receipts r ON q.receipt=r.id WHERE q.task=? AND r.phase='pending' AND json_extract(r.payload,'$.prepared.target.key')!=r.key)))`, p.Prepared.Target.Task, p.Prepared.Target.Task, id, p.RouteScope, d.From, d.From, d.From, d.From).Scan(&eligible); err != nil {
+				return err
+			}
+			if !eligible {
+				return errAwaitingAdmission
+			}
+		}
+		dest := ""
+		if p.Prepared.Target != nil {
+			dest = p.Prepared.Target.Task
+		}
+		if _, err := tx.Exec("DELETE FROM delivery_order WHERE receipt=? AND task!=?", id, dest); err != nil {
+			return err
+		}
+		if p.Prepared.Target != nil {
+			if _, err := tx.Exec("INSERT OR IGNORE INTO delivery_order VALUES(?,?)", id, p.Prepared.Target.Task); err != nil {
+				return err
+			}
+		}
+		if err := writeDecision(tx, id, p); err != nil {
+			return err
+		}
+		_, err := tx.Exec("UPDATE receipts SET payload=? WHERE id=?", string(b), id)
+		return err
+	})
 }
 func (s *Store) receipts(phase string) ([]Receipt, error) {
-	rows, e := s.db.Query("SELECT id,key,COALESCE(payload,''),phase,COALESCE(task,''),COALESCE(notice,''),COALESCE((SELECT root FROM alert_investigations WHERE task=receipts.task),'') FROM receipts WHERE phase=? ORDER BY rowid", phase)
+	rows, e := s.db.Query("SELECT id,key,COALESCE(payload,''),phase,COALESCE(task,''),COALESCE(notice,''),COALESCE((SELECT root FROM triage_links WHERE receipt=receipts.id),(SELECT root FROM alert_investigations WHERE task=receipts.task),''),EXISTS(SELECT 1 FROM triage_audit a WHERE a.receipt=receipts.id AND receipts.task IS NOT NULL AND NOT EXISTS(SELECT 1 FROM observations WHERE task='uncertain:'||receipts.id))  ,EXISTS(SELECT 1 FROM triage_links WHERE receipt=receipts.id AND tentative=1) FROM receipts WHERE phase=? ORDER BY rowid", phase)
 	if e != nil {
 		return nil, e
 	}
@@ -205,7 +273,7 @@ func (s *Store) receipts(phase string) ([]Receipt, error) {
 	for rows.Next() {
 		var r Receipt
 		var raw string
-		if e = rows.Scan(&r.ID, &r.Key, &raw, &r.Phase, &r.Task, &r.Notice, &r.AlertRoot); e != nil {
+		if e = rows.Scan(&r.ID, &r.Key, &raw, &r.Phase, &r.Task, &r.Notice, &r.AlertRoot, &r.RequirePermalink, &r.Tentative); e != nil {
 			return nil, e
 		}
 		if raw != "" {
@@ -227,7 +295,36 @@ func (s *Store) Bind(r Receipt, task, actor, identity, profile, afterTurn string
 func (s *Store) bind(r Receipt, task, actor, identity, profile, afterTurn, uncertain string) error {
 	return s.tx(func(tx *sql.Tx) error {
 		notice := uncertain
-		if r.Payload != nil && r.Payload.Alert != nil {
+		if foreignDelivery(r) {
+			var pinned bool
+			if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM thread_pins WHERE key=? AND scope=?)", r.Key, r.Payload.RouteScope).Scan(&pinned); err != nil {
+				return err
+			}
+			if pinned {
+				// Preserve the actual delivery receipt. The destination may already
+				// have the evidence, but its acknowledgement cannot move this root.
+				_, err := tx.Exec("UPDATE receipts SET task=?,phase='accepted',payload=NULL,notice=NULL WHERE id=?", task, r.ID)
+				if err == nil {
+					_, err = tx.Exec("UPDATE message_reactions SET state='remove' WHERE receipt=?", r.ID)
+				}
+				return err
+			}
+		}
+		if r.Payload != nil && r.Payload.Decision != nil {
+			if uncertain == "" {
+				var err error
+				notice, err = bindTriage(tx, r, task)
+				if err != nil {
+					return err
+				}
+			} else if r.Payload.Decision.From != "" {
+				return fmt.Errorf("cannot commit an uncertain worker handoff")
+			}
+		} else if r.Payload != nil && r.Payload.RouteScope != "" && r.Payload.Prepared != nil && r.Payload.Prepared.Target == nil && r.Payload.Alert == nil {
+			if err := indexTriageCase(tx, r, task); err != nil {
+				return err
+			}
+		} else if r.Payload != nil && r.Payload.Alert != nil {
 			alert := r.Payload.Alert
 			prepared := r.Payload.Prepared
 			if prepared.Target == nil {
@@ -292,10 +389,28 @@ func (s *Store) ImageDelivered(task, fileID string) (bool, error) {
 // Cancel discards a revoked request without activating its thread or posting a notice.
 func (s *Store) Cancel(id string) error {
 	return s.tx(func(tx *sql.Tx) error {
+		if _, err := tx.Exec("DELETE FROM thread_pins WHERE EXISTS(SELECT 1 FROM alert_roots a WHERE a.receipt=? AND a.key=thread_pins.key AND a.scope=thread_pins.scope)", id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM alert_roots WHERE receipt=?", id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM thread_pins WHERE receipt=?", id); err != nil {
+			return err
+		}
 		if _, err := tx.Exec("UPDATE message_reactions SET state=CASE WHEN state='active' THEN 'remove' ELSE 'done' END WHERE receipt=? AND state IN ('add','active')", id); err != nil {
 			return err
 		}
 		_, err := tx.Exec("UPDATE receipts SET phase='done',payload=NULL,notice=NULL WHERE id=? AND phase='pending'", id)
+		return err
+	})
+}
+func (s *Store) uncertainDelivery(id, task, notice string) error {
+	return s.tx(func(tx *sql.Tx) error {
+		if _, err := tx.Exec("INSERT OR REPLACE INTO observations VALUES(?,?)", "uncertain:"+id, task); err != nil {
+			return err
+		}
+		_, err := tx.Exec("UPDATE receipts SET phase='accepted',payload=NULL,notice=? WHERE id=?", notice, id)
 		return err
 	})
 }
@@ -313,7 +428,7 @@ func (s *Store) Done(id string) error {
 	})
 }
 func (s *Store) Tasks() ([]TaskRef, error) {
-	rows, e := s.db.Query("SELECT COALESCE(i.root,r.key),r.task FROM receipts r LEFT JOIN alert_investigations i ON i.task=r.task WHERE r.task IS NOT NULL GROUP BY COALESCE(i.root,r.key),r.task ORDER BY MIN(r.rowid)")
+	rows, e := s.db.Query("SELECT COALESCE(i.root,r.key),r.task FROM receipts r LEFT JOIN alert_investigations i ON i.task=r.task WHERE r.task IS NOT NULL AND NOT EXISTS(SELECT 1 FROM triage_cases c WHERE c.task=r.task AND c.handed_to!='') GROUP BY COALESCE(i.root,r.key),r.task ORDER BY MIN(r.rowid)")
 	if e != nil {
 		return nil, e
 	}

@@ -31,26 +31,28 @@ func (e *commandError) Error() string {
 func (e *commandError) Unwrap() error { return e.cause }
 
 type limitedBuffer struct {
-	bytes.Buffer
+	buf      bytes.Buffer
 	limit    int
 	overflow func()
 }
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if len(p) > b.limit-b.Len() {
+	if len(p) > b.limit-b.buf.Len() {
 		if b.overflow != nil {
 			b.overflow()
 		}
 		return 0, fmt.Errorf("Paddock output exceeds %d bytes", b.limit)
 	}
-	return b.Buffer.Write(p)
+	return b.buf.Write(p)
 }
 
-type diagnosticBuffer struct{ bytes.Buffer }
+func (b *limitedBuffer) Bytes() []byte { return b.buf.Bytes() }
+
+type diagnosticBuffer struct{ buf bytes.Buffer }
 
 func (b *diagnosticBuffer) Write(p []byte) (int, error) {
-	n := min(len(p), max(0, 4096-b.Len()))
-	_, _ = b.Buffer.Write(p[:n])
+	n := min(len(p), max(0, 4096-b.buf.Len()))
+	_, _ = b.buf.Write(p[:n])
 	return len(p), nil
 }
 func (p Paddock) call(ctx context.Context, args []string, out any, limit int) error {
@@ -77,7 +79,7 @@ func (p Paddock) call(ctx context.Context, args []string, out any, limit int) er
 	stderr := &diagnosticBuffer{}
 	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
-		return &commandError{stdout: stdout.Bytes(), stderr: strings.TrimSpace(stderr.String()), operation: args[0], cause: err}
+		return &commandError{stdout: stdout.Bytes(), stderr: strings.TrimSpace(stderr.buf.String()), operation: args[0], cause: err}
 	}
 	if err := json.Unmarshal(stdout.Bytes(), out); err != nil {
 		return fmt.Errorf("invalid Paddock JSON response: %w", err)

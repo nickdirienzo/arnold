@@ -327,3 +327,63 @@ func TestInstalledPaddockShowIdleExpiry(t *testing.T) {
 		t.Fatalf("installed show dropped the resumable idle checkpoint: %+v", task)
 	}
 }
+
+func TestInstalledHandoffInventoryAndRetention(t *testing.T) {
+	binary := os.Getenv("ARNOLD_PADDOCK_TEST_BIN")
+	if binary == "" {
+		t.Skip("set ARNOLD_PADDOCK_TEST_BIN to check guarded retention")
+	}
+	registry := t.TempDir()
+	t.Setenv("PADDOCK_HOME", registry)
+	t.Setenv("REX_SERVER", "unix://"+filepath.Join(registry, "no-rex.sock"))
+	const id = "0123456789abcdef01234567"
+	tree := filepath.Join(registry, "worktrees", id)
+	if err := os.MkdirAll(tree, 0700); err != nil {
+		t.Fatal(err)
+	}
+	git := func(args ...string) string {
+		t.Helper()
+		out, err := exec.Command("git", append([]string{"-C", tree, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test"}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("fixture git %v: %s", err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "-b", "fixture")
+	git("commit", "--allow-empty", "-m", "base")
+	base := git("rev-parse", "HEAD")
+	git("commit", "--allow-empty", "-m", "unique local change")
+	path := filepath.Join(tree, "unpublished-evidence")
+	content := strings.Repeat("evidence", 8192)
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(map[string]any{"version": 1, "id": id, "status": "stopped", "runtime": "host", "repo": tree, "worktree": tree, "branch": "fixture", "base_commit": base, "session": map[string]string{"agent": "claude", "terminal": "screen"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(registry, "tasks")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, id+".json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := Paddock{Binary: binary}
+	inv := p.HandoffInventory(testContext, id)
+	if !inv.Complete || inv.Untracked != 1 || inv.Commits != 1 {
+		t.Fatalf("installed inventory: %+v", inv)
+	}
+	r, err := p.PreviewExpiry(testContext, id)
+	if err != nil || r.Eligible || r.Removed || r.Reason == "" {
+		t.Fatal(r, err)
+	}
+	preserved, err := os.ReadFile(path)
+	if err != nil || string(preserved) != content {
+		t.Fatal("unique file not preserved", err)
+	}
+	if got := git("rev-list", "--count", base+"..HEAD"); got != "1" {
+		t.Fatal("unique commit lost", got)
+	}
+	t.Logf("installed Paddock retained one checkout, one unique commit and %d unpublished bytes; preview: %s", len(preserved), r.Reason)
+}
