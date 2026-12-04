@@ -161,7 +161,7 @@ func TestSplitThreadConvergesOnCanonicalTask(t *testing.T) {
 	f.a.Config.Automation = nil
 	f.a.Config.Triggers = nil
 	f.receive(followup("2", "U1", "<@UA> split"))
-	if _, e := f.a.Store.db.Exec("DELETE FROM bindings"); e != nil {
+	if _, e := f.a.Store.db.Exec("DELETE FROM bindings; DELETE FROM thread_tasks"); e != nil {
 		t.Fatal(e)
 	}
 	f.drain()
@@ -206,6 +206,7 @@ func TestLegacySplitRowsOrderDeterministically(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
+	f.restart() // startup backfill from legacy bindings
 	got, e := f.a.Store.Conversations("T1:C1:1", "engineer-a", "implementation")
 	if e != nil || len(got) != 2 || got[0].Task != "taskA" || got[1].Task != "taskB" {
 		t.Fatal("legacy ordering", got, e)
@@ -259,5 +260,66 @@ func TestAgentSwitchedTaskSkippedForCompatibleOne(t *testing.T) {
 	f.drain()
 	if len(f.p.runs) != 2 || len(f.p.messages) != 1 || f.p.messages[0].Task != "task2" {
 		t.Fatal("agent-incompatible canonical task", f.p.runs, f.p.messages)
+	}
+}
+
+func TestAgentSwitchBackResumesOriginalTask(t *testing.T) {
+	f := sharedContextFixture(t)
+	f.receive(incoming("1"))
+	f.drain()
+	f.a.Config.Agent = "claude"
+	f.receive(followup("2", "U1", "switch"))
+	f.drain()
+	f.a.Config.Agent = ""
+	f.restart()
+	f.receive(followup("3", "U1", "<@UA> back"))
+	f.receive(followup("4", "U3", "<@UA> joining"))
+	f.drain()
+	if len(f.p.runs) != 2 || len(f.p.messages) != 2 || f.p.messages[0].Task != "task1" || f.p.messages[1].Task != "task1" {
+		t.Fatal("A→B→A lost the original task", f.p.runs, f.p.messages)
+	}
+	if f.requester("task1") != "U1" || f.requester("task2") != "U1" {
+		t.Fatal("creator provenance", f.requester("task1"), f.requester("task2"))
+	}
+}
+
+// A database written by 45c16e0 (or earlier) has creator rows only in bindings,
+// and cross-speaker follow-ups delivered into existing tasks have no rows at
+// all. Startup backfill must keep the creator as requester and keep routing.
+func TestStartupBackfillWithCrossSpeakerFollowups(t *testing.T) {
+	f := sharedContextFixture(t)
+	f.receive(alert("1", ""))
+	f.drain()
+	f.receive(followup("2", "U3", "<@UA> joining"))
+	f.receive(followup("3", "U1", "<@UA> me too"))
+	f.drain()
+	// Downgrade the state to the pre-thread_tasks shape.
+	if _, e := f.a.Store.db.Exec("DROP TABLE thread_tasks"); e != nil {
+		t.Fatal(e)
+	}
+	var n int
+	if e := f.a.Store.db.QueryRow("SELECT COUNT(*) FROM bindings").Scan(&n); e != nil || n != 1 {
+		t.Fatal("follower bindings recorded", n, e)
+	}
+	f.restart()
+	f.receive(followup("4", "U3", "<@UA> after upgrade"))
+	f.receive(alert("5", "1"))
+	f.drain()
+	f.restart() // backfill is idempotent
+	f.receive(followup("6", "U1", "<@UA> again"))
+	f.drain()
+	if len(f.p.runs) != 1 || len(f.p.messages) != 5 {
+		t.Fatal("backfill lost routing", f.p.runs, f.p.messages)
+	}
+	for _, m := range f.p.messages {
+		if m.Task != "task1" {
+			t.Fatal("routed elsewhere", m)
+		}
+	}
+	if f.requester("task1") != "automation:monitor" {
+		t.Fatal("creator provenance lost", f.requester("task1"))
+	}
+	if e := f.a.Store.db.QueryRow("SELECT COUNT(*) FROM thread_tasks").Scan(&n); e != nil || n != 1 {
+		t.Fatal("thread_tasks rows", n, e)
 	}
 }

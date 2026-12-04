@@ -423,7 +423,13 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 		case "uncertain", "claimed":
 			return true, a.Store.Finish(row.ID, fmt.Sprintf("Delivery to Paddock task `%s` is uncertain. Inspect it with paddock attach before sending another request. Arnold will not replay this message.", target.Task))
 		case "delivered":
-			return true, a.Store.Bind(row, target.Task, actor, selected.Identity, selected.Profile, p.Prepared.AfterTurn)
+			// Record the task's creator, not the current speaker; Bind never
+			// re-points an existing task.
+			creator := target.Actor
+			if creator == "" {
+				creator = actor
+			}
+			return true, a.Store.Bind(row, target.Task, creator, selected.Identity, selected.Profile, p.Prepared.AfterTurn)
 		default:
 			return false, fmt.Errorf("unknown Paddock delivery receipt")
 		}
