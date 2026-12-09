@@ -188,3 +188,5 @@ ARNOLD_PADDOCK_TEST_BIN="$(command -v paddock)" go test -race ./...
 ```
 
 The suite covers routing/identity policy, minimal follow-ups, retry and restart behavior, Node-generated state compatibility, SQLite single-instance locking, native CLI boundaries, Socket Mode acknowledgements/reconnects, reactions and assistant streams. The optional installed-CLI test uses a disposable registry and deterministic native fixture, with no live model or Slack calls. See [validation](docs/validation.md) for deployment checks and known integration boundaries.
+
+[Slack thread continuity](docs/thread-continuity.md) describes offline delivery, verified replacement, private operator signals and manual ownership decisions. The LaunchAgent uses `--log-dir` for bounded service logs.

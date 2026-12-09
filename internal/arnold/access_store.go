@@ -36,9 +36,9 @@ func scanAccessCard(row interface{ Scan(...any) error }) (c accessCard, err erro
 
 // A recurring alert receipt proves evidence delivery in its source thread.
 // Only the task's original thread can host approval controls.
-const accessThreadBound = `SELECT EXISTS(SELECT 1 FROM receipts r
+const accessThreadBound = `SELECT EXISTS(SELECT 1 FROM (SELECT key,task FROM receipts UNION ALL SELECT key,successor FROM continuity WHERE successor IS NOT NULL) r
 	LEFT JOIN alert_investigations i ON i.task=r.task
-	WHERE r.key=? AND r.task=? AND (i.root IS NULL OR i.root=r.key))`
+	WHERE r.key=? AND r.task=? AND NOT EXISTS(SELECT 1 FROM continuity WHERE predecessor=r.task AND successor IS NOT NULL) AND (i.root IS NULL OR i.root=r.key))`
 
 func (s *Store) saveAccessProposal(ref TaskRef, p AccessProposal) (accessCard, error) {
 	if p.TaskID != ref.Task || p.ID == "" || p.Revision == "" || p.Kind != "network" {

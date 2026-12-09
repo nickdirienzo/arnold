@@ -11,6 +11,7 @@ import (
 )
 
 type Agent struct {
+	notifyOperator   func(string, string) error
 	Triage           alertTriager
 	Config           Config
 	Store            *Store
@@ -18,12 +19,15 @@ type Agent struct {
 	Slack            Chat
 	BotUserID, BotID string
 	Log              *slog.Logger
+	outputMu         sync.Mutex
 	drainMu          sync.Mutex
 	reactionsMu      sync.Mutex
 	reactions        map[string]chan struct{}
 	reactionRetry    time.Time
 	reactionWG       sync.WaitGroup
 	accessWake       chan struct{}
+	clock            func() time.Time
+	outageLogged     int
 }
 
 type threadContextError struct{ err error }
@@ -202,35 +206,16 @@ func (a *Agent) attempt(ctx context.Context, row Receipt) (bool, error) {
 	return false, a.reportDispatch(ctx, row, err)
 }
 func (a *Agent) reportDispatch(ctx context.Context, row Receipt, err error) error {
-	a.logError("Dispatch deferred", err)
-	marker := "dispatch:" + row.ID
-	reported, e := a.Store.Status(marker)
-	if e != nil {
-		return e
+	var threadErr *threadContextError
+	var imageErr *imagePreparationError
+	switch {
+	case errors.As(err, &threadErr):
+		return a.operatorSignal(row.ID, "thread", "Restore Slack thread access. Arnold retained the request.")
+	case errors.As(err, &imageErr):
+		return a.operatorSignal(row.ID, "images", "Verify files:read, the permitted download host and the attachment limits for the pending request.")
+	default:
+		return a.operatorSignal(row.ID, "dispatch", "Inspect the pending Arnold receipt and Paddock configuration. Reconcile its frozen external ID.")
 	}
-	if reported == "" {
-		_, channel, ts, e := splitKey(row.Key)
-		if e != nil {
-			return e
-		}
-		notice := "Arnold could not confirm delivery to Paddock. The request is retained for recovery; an operator should check local logs and Paddock access/configuration."
-		var contextErr *threadContextError
-		if errors.As(err, &contextErr) {
-			notice = "Arnold could not read this Slack thread to prepare the request. Nothing has been sent to Paddock. The request is retained for recovery; an operator should check local logs and Slack access/configuration."
-		}
-		var imageErr *imagePreparationError
-		if errors.As(err, &imageErr) {
-			notice = "Arnold could not prepare the Slack images for this request. Nothing has been sent to Paddock. The request is retained for recovery; an operator should check local logs, the files:read permission, and the limit of 8 new images totaling 20 MiB per request."
-		}
-		if e = a.Slack.Post(ctx, channel, ts, notice, Hash(marker)); e == nil {
-			if e = a.Store.Observed(marker, "reported"); e != nil {
-				return e
-			}
-		} else {
-			a.logError("Dispatch notice deferred", e)
-		}
-	}
-	return nil
 }
 func (a *Agent) maintain(ctx context.Context) error {
 	if err := a.notifyReceipts(ctx); err != nil {
@@ -299,6 +284,10 @@ func (a *Agent) notifyReceipts(ctx context.Context) error {
 	return a.syncReactions(ctx)
 }
 func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
+	var pending bool
+	if err := a.Store.db.QueryRow("SELECT EXISTS(SELECT 1 FROM receipts WHERE id=? AND phase='pending')", row.ID).Scan(&pending); err != nil || !pending {
+		return !pending, err
+	}
 	if row.Payload == nil {
 		return false, fmt.Errorf("pending delivery has no payload")
 	}
@@ -307,6 +296,9 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 	actor := p.Actor
 	if humanEvent(e) {
 		if _, ok := a.Config.Users[e.User]; !ok {
+			if held, err := a.holdChangedRecovery(row.ID); held || err != nil {
+				return false, err
+			}
 			return true, a.Store.Cancel(row.ID)
 		}
 	}
@@ -328,6 +320,9 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 	}
 	selected, ok := a.executionActor(actor)
 	if !ok {
+		if held, err := a.holdChangedRecovery(row.ID); held || err != nil {
+			return false, err
+		}
 		return true, a.Store.Finish(row.ID, "<@"+actor+"> has no configured Paddock identity. An operator must add a user mapping or configure the default automation identity before Arnold can act.")
 	}
 	agent := a.Config.AgentName()
@@ -340,7 +335,10 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 			preparedAgent = "codex"
 		}
 		if p.Prepared.Identity != selected.Identity || p.Prepared.Profile != selected.Profile || preparedAgent != agent {
-			return true, a.Store.Finish(row.ID, "Execution configuration changed during delivery. An operator must inspect the Paddock task before this request can continue.")
+			if held, err := a.holdChangedRecovery(row.ID); held || err != nil {
+				return false, err
+			}
+			return false, a.operatorSignal(row.ID, "configuration", "Verify the original identity, profile and agent for the frozen delivery before continuing.")
 		}
 	} else {
 		previous, err = a.Store.Thread(row.Key)
@@ -638,6 +636,12 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 		if err = a.Store.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM delivery_order q JOIN receipts r ON r.id=q.receipt WHERE r.phase='pending' AND q.task=? AND q.rowid<(SELECT rowid FROM delivery_order WHERE receipt=?))`, target.Task, row.ID).Scan(&earlier); err != nil || earlier {
 			return false, err
 		}
+		if done, active, err := a.resumeContinuity(ctx, row, targetTask); active || err != nil {
+			return done, err
+		}
+		if p.Prepared.Recovery != nil && !a.releaseVerified(ctx, row, targetTask) {
+			return false, a.operatorSignal(target.Task, "release", "Reconcile the frozen handoff receipt, authorized requester, successor generation and current published head before releasing thread data.")
+		}
 		var receipt MessageReceipt
 		if len(p.Prepared.Images) > 0 {
 			client, ok := a.Paddock.(ImagePaddock)
@@ -649,15 +653,24 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 			receipt, err = a.Paddock.Message(ctx, target.Task, p.Prepared.Prompt, row.ID)
 		}
 		if err != nil {
-			return false, err
+			return false, a.operatorSignal(target.Task, "delivery", "Inspect the task and operation lease. The frozen message will reconcile on the same task.")
 		}
 		switch receipt.Status {
 		case "pending":
-			return false, nil
+			if p.Prepared.Recovery != nil {
+				return false, a.operatorSignal(target.Task, "handoff-pending", "Inspect the pending successor receipt. Its frozen external ID remains reserved.")
+			}
+			if strings.Contains(strings.ToLower(receipt.Error), "lease") || strings.Contains(strings.ToLower(receipt.Error), "timeout") || strings.Contains(strings.ToLower(receipt.Error), "deadline") {
+				return false, a.operatorSignal(target.Task, "transient", "Inspect the active operation or timeout. Reconcile the same receipt on the bound task.")
+			}
+			return a.tryContinuity(ctx, row, targetTask)
 		case "uncertain", "claimed":
-			notice := fmt.Sprintf("Delivery to Paddock task `%s` is uncertain. Inspect it with paddock attach before sending another request. Arnold will not replay this message.", target.Task)
+			if err := a.operatorSignal(target.Task, "uncertain", "Inspect the claimed or uncertain Paddock receipt before authorizing any further delivery."); err != nil {
+				return false, err
+			}
+			notice := ""
 			if p.Alert != nil && (p.Decision == nil || p.Decision.Outcome == "trusted alert group") {
-				return true, a.Store.bind(row, target.Task, target.Actor, selected.Identity, selected.Profile, p.Prepared.AfterTurn, notice)
+				return true, a.Store.bind(row, target.Task, target.Actor, selected.Identity, selected.Profile, p.Prepared.AfterTurn, "uncertain")
 			}
 			return true, a.Store.uncertainDelivery(row.ID, target.Task, notice)
 		case "delivered":
@@ -683,10 +696,14 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 	return true, a.Store.Bind(row, t.ID, actor, selected.Identity, selected.Profile, "")
 }
 func (a *Agent) Poll(ctx context.Context) error {
+	a.outputMu.Lock()
+	defer a.outputMu.Unlock()
 	tasks, e := a.Store.Tasks()
 	if e != nil {
 		return e
 	}
+	var failures, showFailures []outputFailure
+	failed := map[string]bool{}
 	for _, ref := range tasks {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -700,7 +717,7 @@ func (a *Agent) Poll(ctx context.Context) error {
 		}
 		detail, showErr := a.Paddock.Show(ctx, ref.Task)
 		if showErr != nil {
-			a.logError("Status deferred for "+ref.Task, showErr)
+			showFailures = append(showFailures, outputFailure{task: ref.Task, err: showErr})
 		} else {
 			if detail.ID != ref.Task {
 				return fmt.Errorf("Paddock returned a different task during polling")
@@ -749,26 +766,18 @@ func (a *Agent) Poll(ctx context.Context) error {
 			recipient.UserID = a.Config.Automation.RecipientUserID
 		}
 		err := RelayOutput(ctx, ref.Task, channel, thread, a.Paddock, a.Slack, a.Store, recipient)
-		marker := "output-error:" + ref.Task
 		if err == nil {
-			if e = a.Store.Observed(marker, "clear"); e != nil {
+			if e = a.outputSucceeded(ref.Task); e != nil {
 				return e
 			}
-			continue
+		} else if !failed[ref.Task] {
+			failed[ref.Task] = true
+			failures = append(failures, outputFailure{task: ref.Task, err: err})
 		}
-		a.logError("Output delivery deferred for "+ref.Task, err)
-		reported, e := a.Store.Status(marker)
-		if e != nil {
-			return e
-		}
-		if reported != "reported" {
-			text := fmt.Sprintf("Arnold could not read or deliver output from Paddock task `%s`. The saved cursor is retained. An operator should inspect the task and local logs; Arnold will not reset or replay its history.", ref.Task)
-			if e = a.Slack.Post(ctx, channel, thread, text, Hash(marker)); e != nil {
-				a.logError("Output notice deferred", e)
-			} else if e = a.Store.Observed(marker, "reported"); e != nil {
-				return e
-			}
-		}
+	}
+	a.logStatusFailures(showFailures)
+	if e = a.handleOutputFailures(ctx, failures); e != nil {
+		return e
 	}
 	return a.syncReactions(ctx)
 }

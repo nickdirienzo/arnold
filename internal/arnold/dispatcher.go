@@ -30,6 +30,12 @@ func (a *Agent) schedule(ctx context.Context, active map[string]bool, start func
 		p := r.Payload
 		if humanEvent(p.Event) {
 			if _, ok := a.Config.Users[p.Event.User]; !ok && !active[r.ID] {
+				if protected, err := a.holdChangedRecovery(r.ID); err != nil {
+					return err
+				} else if protected {
+					held["root:"+r.Key] = true
+					continue
+				}
 				if err := a.Store.Cancel(r.ID); err != nil {
 					return err
 				}
@@ -105,7 +111,7 @@ func (a *Agent) reserveKnownDestination(r Receipt) error {
 		if pin && b.Key != r.Key {
 			continue
 		}
-		_, err = a.Store.db.Exec("INSERT OR IGNORE INTO delivery_order VALUES(?,?)", r.ID, b.Task)
+		_, err = a.Store.db.Exec("INSERT OR IGNORE INTO delivery_order SELECT id,? FROM receipts WHERE id=? AND phase='pending'", b.Task, r.ID)
 		return err
 	}
 	return nil

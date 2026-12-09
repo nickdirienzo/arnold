@@ -72,7 +72,7 @@ func TestPaddockHelper(t *testing.T) {
 		}
 		json.NewEncoder(os.Stdout).Encode(map[string]any{"id": "task1", "runtime": flag("--runtime"), "idle_ttl": flag("--idle-ttl"), "session": map[string]string{"agent": flag("--agent")}, "provenance": map[string]string{"identity": flag("--identity"), "launcher": flag("--launcher")}})
 	case "message":
-		json.NewEncoder(os.Stdout).Encode(map[string]string{"status": args[2]})
+		json.NewEncoder(os.Stdout).Encode(map[string]string{"status": args[2], "task_id": args[1], "external_id": flag("--external-id")})
 		if args[2] != "delivered" {
 			os.Exit(1)
 		}

@@ -189,7 +189,7 @@ func TestThreadContextFailureRetainsRequestAndRecovers(t *testing.T) {
 	f.receive(incoming("1"))
 	f.drain()
 	f.drain()
-	if len(f.p.runs) != 0 || len(f.chat.posts) != 1 || !strings.Contains(f.chat.posts[0], "could not read this Slack thread") || !strings.Contains(f.chat.posts[0], "Nothing has been sent to Paddock") {
+	if len(f.p.runs) != 0 || len(f.chat.posts) != 0 {
 		t.Fatal("thread context failure was misreported or dispatched")
 	}
 	rows, err := f.a.Store.Pending()
@@ -365,10 +365,9 @@ func testPendingAndUncertainDelivery(t *testing.T, status string) {
 	if e != nil || len(pending) != 0 {
 		t.Fatal("uncertain message should not replay")
 	}
-	count := len(f.chat.posts)
 	f.restart()
 	f.drain()
-	if len(f.chat.posts) != count || !strings.Contains(f.chat.posts[count-1], "uncertain") {
+	if action, _ := f.a.Store.Status("operator:task1:uncertain"); len(f.chat.posts) != 0 || action == "" {
 		t.Fatal("uncertain outcome not preserved")
 	}
 }
@@ -556,22 +555,26 @@ func TestUnicodeChunks(t *testing.T) {
 	}
 }
 
-func TestActionableNoticeRetryAndReactionRemoval(t *testing.T) {
+func TestChangedExecutionConfigurationRetainsFrozenDelivery(t *testing.T) {
 	f := newFixture(t)
 	f.p.runErr = errors.New("offline")
 	id := f.receive(incoming("1"))
 	f.drain()
+	original := f.a.Config.Users["U1"]
 	f.a.Config.Users["U1"] = Actor{Identity: "changed", Profile: "implementation"}
 	f.chat.postErr = errors.New("offline")
 	f.drain()
 	f.restart()
 	f.chat.postErr = nil
 	f.drain()
-	if len(f.p.runs) != 0 || len(f.chat.posts) != 2 || !strings.Contains(f.chat.posts[1], "Execution configuration changed") {
-		t.Fatal("notice recovery")
+	pending, err := f.a.Store.Pending()
+	if err != nil || len(pending) != 1 || pending[0].ID != id || len(f.p.runs) != 0 || len(f.chat.posts) != 0 {
+		t.Fatal("changed execution configuration lost the receipt or posted diagnostics")
 	}
-	r, err := f.a.Store.Reaction(id)
-	if err != nil || r.State != "done" {
-		t.Fatal("eyes not removed", err)
+	f.a.Config.Users["U1"] = original
+	f.p.runErr = nil
+	f.drain()
+	if len(f.p.runs) != 1 || f.p.runs[0].ExternalID != id {
+		t.Fatal("restored policy did not recover the frozen receipt")
 	}
 }

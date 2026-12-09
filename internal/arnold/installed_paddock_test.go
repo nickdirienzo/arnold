@@ -137,6 +137,27 @@ func testInstalledPaddockIdleTTLDispatchContract(t *testing.T, binary, agent, pr
 			t.Fatal("changed image message did not conflict", err)
 		}
 	}
+	if provenance == "launcher" && len(images) == 0 {
+		// The recovery reservation must include the exact immutable base.
+		record["base"] = fixtureHead
+		record["base_commit"] = fixtureHead
+		raw, err := json.Marshal(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(filepath.Join(registry, "tasks", taskID+".json"), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		pinned := options
+		pinned.Base = fixtureHead
+		if result, err := p.Run(testContext, pinned); err != nil || result.ID != taskID || result.BaseCommit != fixtureHead {
+			t.Fatal("installed exact-base retry", result.ID, err)
+		}
+		pinned.Base = strings.Repeat("b", 40)
+		if _, err := p.Run(testContext, pinned); err == nil || !strings.Contains(err.Error(), "different dispatch data") {
+			t.Fatal("mutable recovery base accepted", err)
+		}
+	}
 	for _, field := range []string{"prompt", "requester", "context", "profile", "agent"} {
 		t.Run("conflict/"+field, func(t *testing.T) {
 			changed := options

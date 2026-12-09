@@ -1,0 +1,53 @@
+# Slack thread continuity
+
+An offline reply stays on its original Paddock task. Arnold retries the frozen body, images and external ID with `paddock message`, which can resume the original conversation. A delivered receipt completes the request. A claimed or uncertain receipt retains its payload privately for operator reconciliation and leaves the automatic delivery queue. An error before a receipt, a timeout, an idle drain, a lease collision and an unavailable gateway keep the original owner.
+
+## Confirming loss
+
+Only a confirmed pending receipt can start a handoff. Arnold checks the stopped task's recorded OpenShell gateway and workspace. Every page of a successful sandbox inventory must exclude the sandbox ID, name and task label. Checkout removal and cached readiness alone cannot establish loss. An archive or a partial lifecycle operation needs same-task lifecycle review.
+
+The task's original creation receipt, authenticated requester, current admission policy, physical repository, identity and profile must agree. Unsettled approvals, uncertain inputs, competing thread bindings, multi-root investigations and incomplete evidence hold the request. New tasks have a durable creation record. For these, a registry inventory checks for other possible owners in the repository. Only ownership metadata enters the comparison. Arnold discards the response without logging it or including it in a prompt. An older binding or an ambiguous owner requires a private operator decision.
+
+For a PR, Arnold checks Paddock's exact-branch artifact inventory and verifies the open PR's repository, head repository, head ref and full SHA with GitHub. The commit must be available in the original repository for Paddock to seed it. The successor receives the existing PR reference and instructions to preserve that PR. A read-only investigation with an authoritative empty PR inventory can use its pinned base commit. A missing writable workspace without a verifiable published PR stays pending.
+
+## Handoff and restart
+
+SQLite records the launch intent before any launch. Each retry uses the same external ID, requester, repository, base, launcher, agent, idle TTL and bootstrap prompt. The bootstrap asks the new agent to finish its turn without acting. Arnold checks the actual task's provenance, runtime settings, capability restrictions and native completion before delivering Slack data.
+
+Arnold follows Slack reply cursors through the entire accessible thread. It transfers visible message and attachment display fields as JSON lines and supplies supported Slack-hosted images through the normal authenticated download path. Thread history is reference data. The first reconciled pending receipt is a separate instruction. Additional admitted instructions arrive individually in receipt order. A partial history, pagination loop, inaccessible image or oversized transfer retains the request. The recovery history limit is 96 KiB, with the existing eight-image and combined 20 MiB limits.
+
+The owner switch, routing state, disposition of explicitly covered receipts and successor output cursor commit together. The cursor starts after the successor's observed completed turn. Earlier Slack streams, delivered receipts and approvals remain tied to their original task. A successor starts with its own approval controls and output receipts in the same canonical Slack thread.
+
+## Operator decisions
+
+On macOS the service emits a private desktop notification with an opaque reference and an action. The service log and the owner-only SQLite observations table also retain an operator signal. One signal is emitted per reference and reason, including across restarts. Operators can inspect these references without reading message payloads.
+
+```sql
+SELECT task, status FROM observations WHERE task LIKE 'operator:%';
+SELECT id, task FROM held_receipts;
+SELECT predecessor, successor, receipt FROM continuity;
+```
+
+Before manually starting any competing task, coordinate with the Arnold operator and reconcile any recorded launch intent. An existing intent can represent a launch whose response was lost. Inspect the frozen external ID and any existing task before changing ownership. Paddock has no atomic reservation that also fences independently launched manual work.
+
+For a known manual successor, verify the exact predecessor and successor IDs with `paddock show ID --json`, the thread and requester, the published PR head, which pending receipt IDs the owner actually received, and that the context transfer is complete. Configure the following decision in the private routing config using the real verified values. These example identifiers are synthetic.
+
+```json
+{
+  "continuity": {
+    "111111111111111111111111": {
+      "thread": "T1:C1:1234.000001",
+      "successor": "222222222222222222222222",
+      "coveredReceipts": []
+    }
+  }
+}
+```
+
+Only list pending Arnold receipt IDs independently confirmed handled by that successor. An empty list delivers the new pending instruction. The service checks the successor's actual provenance and cursor before adopting it. A missing requester restriction, unverified head or ambiguous receipt requires further operator review. If the operator has verified that no manual replacement exists, use `"noReplacement": true` in place of the successor and covered receipts for that predecessor. Config changes follow the existing service configuration lifecycle.
+
+## Installed API limits
+
+Paddock's `artifacts` returns PR URLs. It lacks an authenticated, read-only PR-head SHA lookup for the task principal. Arnold's GitHub lookup uses no operator login or App key. A private or rate-limited head lookup stays pending. Paddock creates a distinct branch for a new task and has no PR-watch transfer operation. A Slack owner handoff does not move a GitHub watch.
+
+Paddock also lacks a read-only per-message receipt lookup and a scoped successor reservation shared with manual launches. Arnold reconciles only the frozen message through the official idempotent message interface. Operators must resolve uncertain receipts and conflicting ownership privately.

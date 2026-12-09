@@ -31,16 +31,17 @@ type Trigger struct {
 	Contains        string `json:"contains,omitempty"`
 }
 type Config struct {
-	TeamID          string           `json:"teamId"`
-	DefaultRepo     string           `json:"defaultRepo,omitempty"`
-	RequireMention  bool             `json:"requireMention,omitempty"`
-	Channels        map[string]Route `json:"channels"`
-	Users           map[string]Actor `json:"users"`
-	Automation      *Actor           `json:"automation,omitempty"`
-	Triggers        []Trigger        `json:"triggers"`
-	Agent           string           `json:"agent,omitempty"`
-	IdleTTL         string           `json:"idleTtl,omitempty"`
-	AccessApprovers []string         `json:"accessApprovers,omitempty"`
+	Continuity      map[string]OwnerDecision `json:"continuity,omitempty"`
+	TeamID          string                   `json:"teamId"`
+	DefaultRepo     string                   `json:"defaultRepo,omitempty"`
+	RequireMention  bool                     `json:"requireMention,omitempty"`
+	Channels        map[string]Route         `json:"channels"`
+	Users           map[string]Actor         `json:"users"`
+	Automation      *Actor                   `json:"automation,omitempty"`
+	Triggers        []Trigger                `json:"triggers"`
+	Agent           string                   `json:"agent,omitempty"`
+	IdleTTL         string                   `json:"idleTtl,omitempty"`
+	AccessApprovers []string                 `json:"accessApprovers,omitempty"`
 }
 
 var channelID = regexp.MustCompile(`^[CG][A-Z0-9]+$`)
@@ -217,17 +218,18 @@ type Binding struct {
 	Profile  string `json:"profile"`
 }
 type Prepared struct {
-	PhysicalRepo string       `json:"physicalRepo,omitempty"`
-	Images       []InputImage `json:"images,omitempty"`
-	Prompt       string       `json:"prompt"`
-	Previous     *Binding     `json:"previous"`
-	Target       *Binding     `json:"target"`
-	Identity     string       `json:"identity"`
-	Profile      string       `json:"profile"`
-	Agent        string       `json:"agent"`
-	AfterTurn    string       `json:"afterTurn"`
-	Repo         string       `json:"repo"`
-	IdleTTL      string       `json:"idleTtl,omitempty"`
+	Recovery     *recoveryCheckpoint `json:"recovery,omitempty"`
+	PhysicalRepo string              `json:"physicalRepo,omitempty"`
+	Images       []InputImage        `json:"images,omitempty"`
+	Prompt       string              `json:"prompt"`
+	Previous     *Binding            `json:"previous"`
+	Target       *Binding            `json:"target"`
+	Identity     string              `json:"identity"`
+	Profile      string              `json:"profile"`
+	Agent        string              `json:"agent"`
+	AfterTurn    string              `json:"afterTurn"`
+	Repo         string              `json:"repo"`
+	IdleTTL      string              `json:"idleTtl,omitempty"`
 }
 type Payload struct {
 	Correction    bool             `json:"correction,omitempty"`
@@ -257,19 +259,42 @@ type IdleCheckpoint struct {
 	DrainConfirmed bool   `json:"drain_confirmed"`
 	PaneClosed     bool   `json:"pane_closed"`
 }
+type sandboxConfig struct {
+	WatchAuthors []string `json:"watch_authors"`
+	Account      string   `json:"codex_account_id"`
+	Image        string   `json:"image"`
+	Policy       string   `json:"policy"`
+	Memory       string   `json:"memory"`
+	CPU          string   `json:"cpu"`
+
+	Binary     string            `json:"binary"`
+	ConfigHome string            `json:"config_home"`
+	StateHome  string            `json:"state_home"`
+	TLSDir     string            `json:"tls_dir"`
+	Gateway    string            `json:"gateway"`
+	Workspace  string            `json:"workspace"`
+	Providers  map[string]string `json:"agent_providers"`
+}
 type modelSandbox struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	Ready  bool   `json:"ready"`
-	Config struct {
-		Gateway   string            `json:"gateway"`
-		Workspace string            `json:"workspace"`
-		Providers map[string]string `json:"agent_providers"`
-	} `json:"config"`
+	Repository   string          `json:"repository"`
+	Identity     json.RawMessage `json:"identity"`
+	ID           string          `json:"id"`
+	Name         string          `json:"name"`
+	Ready        bool            `json:"ready"`
+	Config       sandboxConfig   `json:"config"`
+	Image        string          `json:"image"`
+	Guard        bool            `json:"read_only_guard"`
+	GuardVersion int             `json:"read_only_guard_version"`
+	Provider     string          `json:"provider"`
 }
 type Task struct {
-	Launcher struct {
-		Model string `json:"model"`
+	CreatedAt    string            `json:"created_at"`
+	BaseCommit   string            `json:"base_commit"`
+	Branch       string            `json:"branch"`
+	PullRequests []json.RawMessage `json:"pull_requests"`
+	Launcher     struct {
+		Model    string `json:"model"`
+		ReadOnly bool   `json:"read_only"`
 	} `json:"launcher"`
 	OpenShell          *modelSandbox   `json:"openshell,omitempty"`
 	Repo               string          `json:"repo"`
@@ -292,9 +317,12 @@ type Task struct {
 		RequesterSource string            `json:"requester_source"`
 		ExternalID      string            `json:"external_id"`
 		Context         map[string]string `json:"context"`
+		Capabilities    []string          `json:"capabilities"`
+		Caller          string            `json:"caller"`
 		GitHubActor     string            `json:"github_actor"`
 	} `json:"provenance"`
 	Session struct {
+		TrustProject   bool   `json:"trust_project"`
 		Generation     int    `json:"generation,omitempty"`
 		Agent          string `json:"agent"`
 		ConversationID string `json:"conversation_id"`
@@ -324,6 +352,7 @@ type OutputPage struct {
 	HasMore    bool          `json:"has_more"`
 }
 type RunOptions struct {
+	Base                                                      string
 	Images                                                    []InputImage
 	Prompt, Repo, Actor, Identity, Profile, Agent, ExternalID string
 	IdleTTL                                                   string
@@ -361,7 +390,10 @@ type ImagePaddock interface {
 	MessageWithImages(context.Context, string, string, string, []InputImage) (MessageReceipt, error)
 }
 type MessageReceipt struct {
-	Status string `json:"status"`
+	Error      string `json:"error"`
+	TaskID     string `json:"task_id"`
+	ExternalID string `json:"external_id"`
+	Status     string `json:"status"`
 }
 type TaskRef struct{ Key, Task string }
 type Stream struct {
