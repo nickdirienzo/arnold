@@ -139,8 +139,17 @@ func testInstalledPaddockIdleTTLDispatchContract(t *testing.T, binary, agent, pr
 	}
 	if provenance == "launcher" && len(images) == 0 {
 		// The recovery reservation must include the exact immutable base.
-		record["base"] = fixtureHead
-		record["base_commit"] = fixtureHead
+		head := func() string {
+			t.Helper()
+			b, err := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			return strings.TrimSpace(string(b))
+		}
+		pinnedHead := head()
+		record["base"] = pinnedHead
+		record["base_commit"] = pinnedHead
 		raw, err := json.Marshal(record)
 		if err != nil {
 			t.Fatal(err)
@@ -149,11 +158,14 @@ func testInstalledPaddockIdleTTLDispatchContract(t *testing.T, binary, agent, pr
 			t.Fatal(err)
 		}
 		pinned := options
-		pinned.Base = fixtureHead
-		if result, err := p.Run(testContext, pinned); err != nil || result.ID != taskID || result.BaseCommit != fixtureHead {
+		pinned.Base = pinnedHead
+		if result, err := p.Run(testContext, pinned); err != nil || result.ID != taskID || result.BaseCommit != pinnedHead {
 			t.Fatal("installed exact-base retry", result.ID, err)
 		}
-		pinned.Base = strings.Repeat("b", 40)
+		if b, err := exec.Command("git", "-C", repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "--allow-empty", "-m", "another fixture commit").CombinedOutput(); err != nil {
+			t.Fatalf("second fixture commit: %v %s", err, b)
+		}
+		pinned.Base = head()
 		if _, err := p.Run(testContext, pinned); err == nil || !strings.Contains(err.Error(), "different dispatch data") {
 			t.Fatal("mutable recovery base accepted", err)
 		}
