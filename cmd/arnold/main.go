@@ -17,9 +17,14 @@ import (
 
 	"github.com/joho/godotenv"
 	"github.com/nickdirienzo/arnold/internal/arnold"
+	"github.com/nickdirienzo/arnold/internal/logfile"
 )
 
 var version = "dev"
+
+// Descriptors re-pointed at the bounded log files when --log-dir is set.
+// Tests substitute temporary files.
+var stdoutTarget, stderrTarget = os.Stdout, os.Stderr
 
 func main() {
 	if e := run(os.Args[1:], os.Stdout); e != nil {
@@ -54,6 +59,7 @@ func run(args []string, out io.Writer) error {
 	state := flags.String("state", "", "SQLite state path (or ARNOLD_STATE)")
 	binary := flags.String("paddock", "", "Paddock executable (or PADDOCK_BIN)")
 	interval := flags.Duration("poll-interval", 5*time.Second, "conversation and access polling interval")
+	logDir := flags.String("log-dir", "", "write stdout.log and stderr.log here, each capped at 100 MiB with 3 archives (stdout/stderr otherwise)")
 	flags.Usage = func() {
 		fmt.Fprintln(out, "Usage: arnold [run] [options]\n       arnold launchd [options]\n       arnold version\n\nSlack conversations delegated to Paddock/OpenShell.")
 		flags.PrintDefaults()
@@ -69,6 +75,15 @@ func run(args []string, out io.Writer) error {
 	}
 	if *interval <= 0 {
 		return fmt.Errorf("poll interval must be positive")
+	}
+	if *logDir != "" {
+		// Set up first so configuration and runtime failures are captured.
+		w, closeLogs, e := openLogs(*logDir)
+		if e != nil {
+			return e
+		}
+		defer closeLogs()
+		out = w
 	}
 	if *envFile != "" {
 		if e := godotenv.Load(*envFile); e != nil && !errors.Is(e, os.ErrNotExist) {
@@ -95,6 +110,25 @@ func run(args []string, out io.Writer) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	return arnold.Serve(ctx, c, store, p, slack, *interval, log)
+}
+
+// openLogs redirects the process's stdout and stderr descriptors to size-capped
+// files in dir. Re-pointing the descriptors replaces those inherited from
+// launchd, so rotation reclaims space and panics land in the bounded stderr.log.
+func openLogs(dir string) (io.Writer, func(), error) {
+	if e := os.MkdirAll(dir, 0o700); e != nil {
+		return nil, nil, e
+	}
+	stdout, e := logfile.Open(filepath.Join(dir, "stdout.log"), logfile.Options{Redirect: stdoutTarget})
+	if e != nil {
+		return nil, nil, e
+	}
+	stderr, e := logfile.Open(filepath.Join(dir, "stderr.log"), logfile.Options{Redirect: stderrTarget})
+	if e != nil {
+		stdout.Close()
+		return nil, nil, e
+	}
+	return stdout, func() { stdout.Close(); stderr.Close() }, nil
 }
 func renderLaunchd(args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("arnold launchd", flag.ContinueOnError)
@@ -135,7 +169,7 @@ func renderLaunchd(args []string, out io.Writer) error {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
  <key>Label</key><string>dev.arnold.slack</string>
- <key>ProgramArguments</key><array><string>%s</string><string>run</string><string>--env-file</string><string>%s</string></array>
+ <key>ProgramArguments</key><array><string>%s</string><string>run</string><string>--env-file</string><string>%s</string><string>--log-dir</string><string>%s</string></array>
  <key>WorkingDirectory</key><string>%s</string>
  <key>EnvironmentVariables</key><dict><key>PATH</key><string>%s</string></dict>
  <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
@@ -143,6 +177,6 @@ func renderLaunchd(args []string, out io.Writer) error {
  <key>StandardOutPath</key><string>%s</string>
  <key>StandardErrorPath</key><string>%s</string>
 </dict></plist>
-`, esc(exe), esc(filepath.Join(dir, ".env")), esc(dir), esc(path), esc(filepath.Join(dir, "state", "stdout.log")), esc(filepath.Join(dir, "state", "stderr.log")))
+`, esc(exe), esc(filepath.Join(dir, ".env")), esc(filepath.Join(dir, "state")), esc(dir), esc(path), esc(filepath.Join(dir, "state", "stdout.log")), esc(filepath.Join(dir, "state", "stderr.log")))
 	return e
 }

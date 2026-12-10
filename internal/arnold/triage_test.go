@@ -356,7 +356,7 @@ func TestTriageLaterFindingAndCleanup(t *testing.T) {
 				t.Fatal(err)
 			}
 			if status != "delivered" {
-				if dest != "" || state != "" || len(f.p.messages) != 1 || len(f.chat.posts) != 1 || !strings.Contains(f.chat.posts[0], "uncertain") {
+				if dest != "" || state != "" || len(f.p.messages) != 1 || len(f.chat.posts) != 0 {
 					t.Fatal(dest, state, f.p.messages, f.chat.posts)
 				}
 				return

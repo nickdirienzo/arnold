@@ -51,7 +51,8 @@ func (a *Agent) indexPreviousRoots(ctx context.Context, p Payload, resolved stri
 		LEFT JOIN alert_investigations i ON i.task=b.task
 		WHERE b.identity=? AND b.profile=? AND substr(b.key,1,length(?))=? AND CAST(substr(b.key,length(?)+1) AS REAL) BETWEEN unixepoch()-604800 AND unixepoch()+60
 		AND (i.task IS NULL OR (i.root=b.key AND i.open=1 AND i.repo=?))
-		AND NOT EXISTS(SELECT 1 FROM triage_cases c WHERE c.task=b.task)
+		AND NOT EXISTS(SELECT 1 FROM continuity WHERE predecessor=b.task AND successor IS NOT NULL)
+ AND NOT EXISTS(SELECT 1 FROM triage_cases c WHERE c.task=b.task)
 		ORDER BY b.rowid DESC LIMIT ?`, selected.Identity, selected.Profile, prefix, prefix, prefix, a.Config.ChannelRoute(p.Event.Channel).Repo, candidateLimit)
 	if err != nil {
 		return err

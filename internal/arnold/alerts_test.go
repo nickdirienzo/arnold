@@ -437,7 +437,7 @@ func TestLinkedAlertCannotHostApprovalCard(t *testing.T) {
 	}
 }
 
-func TestUncertainNoticeSurvivesMissingPermalink(t *testing.T) {
+func TestUncertainDeliverySignalsOperatorPrivately(t *testing.T) {
 	f := recurringFixture(t)
 	f.receive(firing("1"))
 	f.drain()
@@ -445,7 +445,7 @@ func TestUncertainNoticeSurvivesMissingPermalink(t *testing.T) {
 	f.chat.permalinkErr = errors.New("missing root")
 	f.receive(firing("2"))
 	f.drain()
-	if len(f.chat.posts) != 1 || !strings.Contains(f.chat.posts[0], "uncertain") || !strings.Contains(f.chat.posts[0], "timestamp `1`") || f.chat.postThreads[0] != "C1:2" {
+	if action, _ := f.a.Store.Status("operator:task1:uncertain"); len(f.chat.posts) != 0 || action == "" {
 		t.Fatal(f.chat.posts, f.chat.postThreads)
 	}
 }

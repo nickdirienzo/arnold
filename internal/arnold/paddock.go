@@ -79,6 +79,9 @@ func (p Paddock) call(ctx context.Context, args []string, out any, limit int) er
 	stderr := &diagnosticBuffer{}
 	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return &commandError{stdout: stdout.Bytes(), stderr: strings.TrimSpace(stderr.buf.String()), operation: args[0], cause: err}
 	}
 	if err := json.Unmarshal(stdout.Bytes(), out); err != nil {
@@ -162,6 +165,9 @@ func (p Paddock) Run(ctx context.Context, o RunOptions) (Task, error) {
 		o.Agent = "codex"
 	}
 	args := []string{"run", "--prompt-file", filepath.Join(dir, "prompt"), "--repo", o.Repo, "--runtime", "openshell", "--agent", o.Agent, "--identity", o.Identity, "--launcher", o.Profile, "--requester", o.Actor, "--requester-source", "arnold-slack", "--external-id", o.ExternalID, "--context-file", filepath.Join(dir, "context"), "--json", "--detach"}
+	if o.Base != "" {
+		args = append(args, "--base", o.Base)
+	}
 	if len(o.Images) > 0 {
 		manifest, err := writeImageManifest(dir, o.Images)
 		if err != nil {
@@ -176,7 +182,7 @@ func (p Paddock) Run(ctx context.Context, o RunOptions) (Task, error) {
 	// A pre-launcher task has only provenance.profile. Inspect a confirmed
 	// dispatch conflict before retrying without the new launcher assertion.
 	var ce *commandError
-	if errors.As(e, &ce) {
+	if o.Base == "" && errors.As(e, &ce) {
 		match := legacyDispatchConflict.FindStringSubmatch(ce.stderr)
 		if len(match) == 2 {
 			prior, showErr := p.Show(ctx, match[1])
@@ -241,9 +247,12 @@ func (p Paddock) MessageWithImages(ctx context.Context, id, prompt, external str
 		if errors.As(e, &ce) && json.Unmarshal(ce.stdout, &r) == nil {
 			switch r.Status {
 			case "pending", "uncertain", "claimed":
-				return r, nil
+				e = nil
 			}
 		}
+	}
+	if e == nil && (r.TaskID != id || r.ExternalID != external) {
+		return MessageReceipt{}, fmt.Errorf("Paddock message receipt identity mismatch")
 	}
 	return r, e
 }

@@ -76,6 +76,10 @@ func OpenStore(path string) (s *Store, err error) {
  CREATE UNIQUE INDEX IF NOT EXISTS open_alert_scope ON alert_investigations(scope) WHERE open=1;
  CREATE TABLE IF NOT EXISTS task_images (task TEXT,file_id TEXT,PRIMARY KEY(task,file_id));
  CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY,key TEXT,payload TEXT,phase TEXT DEFAULT 'pending',task TEXT,notice TEXT);
+ CREATE TABLE IF NOT EXISTS held_receipts(id TEXT PRIMARY KEY,task TEXT NOT NULL,payload TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS managed_tasks(task TEXT PRIMARY KEY);
+ CREATE TABLE IF NOT EXISTS count_continuations(task TEXT PRIMARY KEY,base TEXT NOT NULL,conversation TEXT NOT NULL,generation INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS continuity(predecessor TEXT PRIMARY KEY,receipt TEXT NOT NULL UNIQUE,key TEXT NOT NULL,plan TEXT,successor TEXT UNIQUE);
  CREATE TABLE IF NOT EXISTS observations (task TEXT PRIMARY KEY,status TEXT);
  CREATE TABLE IF NOT EXISTS output_cursors (task TEXT PRIMARY KEY,cursor TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS output_receipts (task TEXT,event TEXT,chunk INTEGER,PRIMARY KEY(task,event,chunk));
@@ -161,7 +165,7 @@ func (s *Store) Binding(key, actor, identity, profile string) (*Binding, error) 
 func (s *Store) Conversations(key, identity, profile, repo string) ([]Binding, error) {
 	rows, e := s.db.Query(`SELECT COALESCE(i.root,b.key),b.task,b.actor,b.identity,b.profile FROM thread_tasks b
  LEFT JOIN alert_investigations i ON i.task=b.task
- WHERE b.key=? AND b.identity=? AND b.profile=? AND (i.task IS NULL OR i.repo=?) AND NOT EXISTS(SELECT 1 FROM triage_cases c WHERE c.task=b.task AND c.handed_to!='')
+ WHERE NOT EXISTS(SELECT 1 FROM continuity c WHERE c.predecessor=b.task AND c.successor IS NOT NULL) AND b.key=? AND b.identity=? AND b.profile=? AND (i.task IS NULL OR i.repo=?) AND NOT EXISTS(SELECT 1 FROM triage_cases c WHERE c.task=b.task AND c.handed_to!='')
  ORDER BY COALESCE((SELECT MIN(r.rowid) FROM receipts r WHERE r.task=b.task AND r.key=b.key),9223372036854775807),b.task`, key, identity, profile, repo)
 	if e != nil {
 		return nil, e
@@ -224,6 +228,15 @@ func (s *Store) Prepare(id string, p Payload) error {
 		return e
 	}
 	return s.tx(func(tx *sql.Tx) error {
+		if p.Prepared.Target != nil {
+			var reserved bool
+			if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM continuity WHERE predecessor=?)", p.Prepared.Target.Task).Scan(&reserved); err != nil {
+				return err
+			}
+			if reserved {
+				return errAwaitingAdmission
+			}
+		}
 		if _, err := tx.Exec("UPDATE alert_roots SET physical=? WHERE receipt=? AND physical=''", p.Prepared.PhysicalRepo, id); err != nil {
 			return err
 		}
@@ -294,7 +307,7 @@ func (s *Store) Bind(r Receipt, task, actor, identity, profile, afterTurn string
 
 func (s *Store) bind(r Receipt, task, actor, identity, profile, afterTurn, uncertain string) error {
 	return s.tx(func(tx *sql.Tx) error {
-		notice := uncertain
+		notice := ""
 		if foreignDelivery(r) {
 			var pinned bool
 			if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM thread_pins WHERE key=? AND scope=?)", r.Key, r.Payload.RouteScope).Scan(&pinned); err != nil {
@@ -343,6 +356,10 @@ func (s *Store) bind(r Receipt, task, actor, identity, profile, afterTurn, uncer
 			}
 		}
 		if uncertain != "" {
+			notice = ""
+			if _, err := tx.Exec("INSERT OR IGNORE INTO held_receipts SELECT id,?,payload FROM receipts WHERE id=? AND payload IS NOT NULL", task, r.ID); err != nil {
+				return err
+			}
 			// Preserve the attempted target for follow-ups and retain the
 			// disposition after the one-time operator notice is delivered.
 			if _, err := tx.Exec("INSERT OR REPLACE INTO observations VALUES(?,?)", "uncertain:"+r.ID, task); err != nil {
@@ -353,6 +370,11 @@ func (s *Store) bind(r Receipt, task, actor, identity, profile, afterTurn, uncer
 			}
 		}
 		if uncertain == "" && r.Payload != nil && r.Payload.Prepared != nil {
+			if r.Payload.Prepared.Target == nil {
+				if _, err := tx.Exec("INSERT OR IGNORE INTO managed_tasks VALUES(?)", task); err != nil {
+					return err
+				}
+			}
 			for _, image := range r.Payload.Prepared.Images {
 				if _, err := tx.Exec("INSERT OR IGNORE INTO task_images VALUES(?,?)", task, image.FileID); err != nil {
 					return err
@@ -407,7 +429,13 @@ func (s *Store) Cancel(id string) error {
 }
 func (s *Store) uncertainDelivery(id, task, notice string) error {
 	return s.tx(func(tx *sql.Tx) error {
+		if _, err := tx.Exec("INSERT OR IGNORE INTO held_receipts SELECT id,?,payload FROM receipts WHERE id=? AND payload IS NOT NULL", task, id); err != nil {
+			return err
+		}
 		if _, err := tx.Exec("INSERT OR REPLACE INTO observations VALUES(?,?)", "uncertain:"+id, task); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("UPDATE message_reactions SET state='remove' WHERE receipt=? AND state!='done'", id); err != nil {
 			return err
 		}
 		_, err := tx.Exec("UPDATE receipts SET phase='accepted',payload=NULL,notice=? WHERE id=?", notice, id)
@@ -428,7 +456,13 @@ func (s *Store) Done(id string) error {
 	})
 }
 func (s *Store) Tasks() ([]TaskRef, error) {
-	rows, e := s.db.Query("SELECT COALESCE(i.root,r.key),r.task FROM receipts r LEFT JOIN alert_investigations i ON i.task=r.task WHERE r.task IS NOT NULL AND NOT EXISTS(SELECT 1 FROM triage_cases c WHERE c.task=r.task AND c.handed_to!='') GROUP BY COALESCE(i.root,r.key),r.task ORDER BY MIN(r.rowid)")
+	rows, e := s.db.Query(`WITH owners AS (
+ SELECT key,task,rowid AS n FROM receipts WHERE task IS NOT NULL
+ UNION ALL SELECT key,successor,9223372036854775807 FROM continuity WHERE successor IS NOT NULL)
+ SELECT COALESCE(i.root,r.key),r.task FROM owners r LEFT JOIN alert_investigations i ON i.task=r.task
+ WHERE NOT EXISTS(SELECT 1 FROM continuity WHERE predecessor=r.task AND successor IS NOT NULL)
+ AND NOT EXISTS(SELECT 1 FROM triage_cases c WHERE c.task=r.task AND c.handed_to!='')
+ GROUP BY COALESCE(i.root,r.key),r.task ORDER BY MIN(r.n),r.task`)
 	if e != nil {
 		return nil, e
 	}

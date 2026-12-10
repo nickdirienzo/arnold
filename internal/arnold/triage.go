@@ -206,6 +206,18 @@ func (a *Agent) decideRoute(ctx context.Context, p *Payload, receipt, key string
 	}
 	canMove := existing == nil
 	if existing != nil {
+		// A normal same-thread instruction should reach its stopped or recovered
+		// owner. New alert occurrences and explicit triage corrections keep their
+		// existing classification and admission rules.
+		if existing.Key == key && !p.TriageAlert && p.FindingTask == "" && !p.Correction {
+			var recovered bool
+			if err := a.Store.db.QueryRow("SELECT EXISTS(SELECT 1 FROM continuity WHERE successor=? AND key=?)", existing.Task, key).Scan(&recovered); err != nil {
+				return nil, Task{}, err
+			}
+			if recovered || task.Status == "stopped" {
+				return existing, task, nil
+			}
+		}
 		c, ok, err := a.Store.sourceCase(existing.Task, p.RouteScope, key)
 		if err != nil {
 			return nil, Task{}, err
