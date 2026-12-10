@@ -10,35 +10,13 @@ The task's original creation receipt, authenticated requester, current admission
 
 Arnold checks newer registry entries for the repository. An independent thread’s authenticated task can be excluded when its caller, workspace, channel, root, requester, launcher, identity and deterministic external ID agree with its settled creation receipt and binding, or with a recovery reservation in that other thread. An uncorroborated label, a conflicting predecessor claim, or a manual task with unclear ownership holds recovery. The poller rechecks the reservation against the exact installed successor before the first native delivery.
 
-For a PR, Arnold checks Paddock's exact-branch artifact inventory and verifies the open PR's repository, head repository, head ref and full SHA with GitHub. The commit must be available in the original repository for Paddock to seed it. The successor receives the existing PR reference and instructions to preserve that PR. For an investigation that used a read-only launcher and has no PR, Arnold requires an authoritative empty PR inventory, the original OpenShell v5 read-only guard, pinned image digests and the Paddock App’s read-only investigation capabilities. The base SHA must name a commit in the original physical repository. Arnold checks locally without fetching. A conflicting retained head, reported commit, patch, untracked file, failed PR lookup or unknown guard holds the receipt for review. An empty artifact list from an absent sandbox cannot establish that its workspace was clean. The guard establishes the repository boundary. Scratch files, unreported findings and native conversation contents may be lost; the handoff tells the agent to recheck conclusions that depended on them.
+## Reconnecting an admitted request
 
-### Independent requests after loss of a writable checkout
+After confirmed loss, an ordinary admission from a participant in the thread’s authorized execution scope can start recovery. This includes a teammate asking a question or requesting an edit on a writable launcher with no PR. The current sender remains identified on their message. The replacement preserves the task creator’s requester restriction, App identity, launcher, runtime, agent, capabilities and idle TTL. Earlier launch reservations retain their frozen settings on retry.
 
-An implementation launcher can run an investigation while still having permission to write. An authoritative empty PR list identifies the original base as a possible starting point. It cannot establish what was in the lost checkout. Ordinary questions stay queued unless Arnold can establish that the head request can proceed independently. Reported commits, patches, untracked files, a conflicting recorded head or an unavailable PR lookup still hold recovery.
+Arnold checks Paddock’s exact-branch PR inventory. For an existing PR it verifies the open PR’s repository, head repository, head ref and commit with GitHub. The handoff includes the predecessor branch and existing PR so the successor can continue the same work. With an authoritative empty PR inventory, Arnold checks the original physical repository for retained task commits, the predecessor’s local branch and a cached branch from the matching GitHub origin. It uses the latest provable commit on that history, falling back to the verified original base when unpublished work is missing. A divergent history or unresolved PR ownership needs reconciliation.
 
-An authorized teammate sharing the original execution mapping can ask an independent count question such as “Latest count?” or “How many active accounts are there for example.test?” After verified loss, Arnold can answer at the recorded base using Paddock’s guarded `investigation` launcher under the original App identity, requester, agent, model, OpenShell configuration and idle TTL. Arnold checks the native v5 guard, pinned image and read-only repository and GitHub capabilities before releasing history. The question selects a count operation. The service and Paddock select and enforce the launcher.
-
-The same thread can filter the count with a follow-up such as “Check the example domain.” Each receipt is checked against the installed count-only conversation. The handoff records the uncertainty about unpublished work. Edits, mixed instructions and ambiguous requests to resume stay queued for private review. A denied launcher, different policy or model, missing guard, or unverified owner also holds delivery. The count can use only evidence available to the guarded task. Third-party data access still depends on the configured provider, credentials and network approvals.
-
-The original requester may explicitly opt into an independent request in the admitted reply. Use a first line consisting of the Arnold mention followed by `start fresh at <full original commit SHA>`, then put the new request on the next line. Arnold checks the current authenticated event and the exact commit in the original repository. Instructions in historical messages cannot authorize this operation.
-
-For an **already queued** question, the operator can verify that the request stands on its own and attest to its receipt and base in the private continuity configuration. A later message cannot jump ahead of a pending receipt. This synthetic example applies to one receipt and keeps the competing-owner checks active:
-
-```json
-{
-  "continuity": {
-    "111111111111111111111111": {
-      "thread": "T1:C1:1234.000001",
-      "freshRequest": {
-        "receipt": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-      }
-    }
-  }
-}
-```
-
-For these explicitly authorized fresh requests, the successor uses the original launcher, identity, restrictions and idle TTL. Its handoff identifies the new request, the verified base, and the uncertainty about unpublished predecessor work. This is an independent start under the existing permissions. An enforced read-only sandbox requires a read-only launcher; Paddock has no per-task read-only override for a writable launcher.
+The successor receives the accessible Slack history as context. Missing edits, scratch files and unreported findings remain unknown. If a particular action depends on a missing file, the successor explains that limitation in the thread and can still answer other requests. Read-only tasks keep their verified OpenShell guard. New replacements for writable tasks use the same writable launcher.
 
 ## Handoff and restart
 

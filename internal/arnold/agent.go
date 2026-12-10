@@ -529,9 +529,6 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 			}
 			if installed {
 				lines = append(lines, bootstrapRelease)
-				if targetTask.Provenance.Launcher == countLauncher && selected.Profile != countLauncher {
-					lines = append(lines, countInstructions)
-				}
 			}
 		}
 		contextText := ""
@@ -647,10 +644,10 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 	}
 	if target != nil {
 		if err = a.verifyDeliveryTask(ctx, row, targetTask, selected, agent); err != nil {
-			if !errors.Is(err, errCountScope) {
+			if !errors.Is(err, errRecoveryScope) {
 				return false, err
 			}
-			return false, a.operatorSignal(row.ID, "delivery-scope", "Verify the bound task and receipt. A count-only investigation can answer independent counts; edits and ambiguous requests require a separate ownership decision.")
+			return false, a.operatorSignal(row.ID, "delivery-scope", "Reconcile the installed owner and its earlier native receipt before releasing this request.")
 		}
 		if !repoAvailable || !matchesRepository(targetTask, resolved) {
 			return false, fmt.Errorf("investigation repository unavailable or changed")

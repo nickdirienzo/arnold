@@ -623,7 +623,7 @@ func TestDispatcherRecoversTwoAdmittedMentionsAndRelaysOrdinaryFollowup(t *testi
 	}
 }
 
-func TestNoPRRecoveryRequiresImmutableCheckoutAtVerifiedCommit(t *testing.T) {
+func TestNoPRRecoveryUsesVerifiedTaskCommitAndPreservesLauncher(t *testing.T) {
 	repo := t.TempDir()
 	git := func(args ...string) string {
 		t.Helper()
@@ -637,15 +637,44 @@ func TestNoPRRecoveryRequiresImmutableCheckoutAtVerifiedCommit(t *testing.T) {
 	git("commit", "--allow-empty", "-m", "recorded base")
 	base := git("rev-parse", "HEAD")
 	git("commit", "--allow-empty", "-m", "later default head")
+	head := git("rev-parse", "HEAD")
 	tree := git("rev-parse", "HEAD^{tree}")
-	for _, name := range []string{"verified", "writable", "legacy guard", "no guard", "unknown guard", "write capability", "unverified image", "missing commit", "tree object", "artifact commit", "patch", "untracked", "retained head differs", "shipped head differs", "missing inventory", "PR lookup failed", "recorded PR", "partial inventory"} {
+	for _, name := range []string{"verified", "writable", "legacy guard", "no guard", "unknown guard", "write capability", "unverified image", "missing commit", "tree object", "artifact commit", "patch", "untracked", "retained head differs", "shipped head differs", "missing inventory", "PR lookup failed", "recorded PR", "partial inventory", "surviving task branch", "missing tip with retained parent", "divergent retained commits", "cached published branch", "unrelated remote", "retained head without base", "invalid base with retained head"} {
 		t.Run(name, func(t *testing.T) {
 			old := Task{ID: "fixture", Runtime: "openshell", Repo: repo, Branch: "paddock/fixture", BaseCommit: base, OpenShell: &modelSandbox{Provider: "fixture", Repository: "example/project", Ready: true, Guard: true, GuardVersion: 5, Image: "sha256:" + strings.Repeat("a", 64)}}
 			old.OpenShell.Config.Image = "example.invalid/base@sha256:" + strings.Repeat("b", 64)
 			old.Launcher.ReadOnly = true
 			old.Provenance.Capabilities = []string{"repository.read", "analysis", "github.read"}
 			art := map[string]any{"task_id": old.ID, "branch": old.Branch, "workspace_available": false, "workspace_error": "sandbox absent", "commit_ids": []string{}, "untracked_files": []string{}, "pull_requests": []string{}}
+			want := base
 			switch name {
+			case "invalid base with retained head":
+				old.BaseCommit = tree
+				old.WorkspaceCommit = head
+			case "retained head without base":
+				old.BaseCommit = fixtureHead
+				old.WorkspaceCommit = head
+				want = head
+			case "cached published branch", "unrelated remote":
+				url := "https://github.com/example/project.git"
+				if name == "unrelated remote" {
+					url = "https://github.com/example/other.git"
+				} else {
+					want = head
+				}
+				git("remote", "add", "origin", url)
+				git("update-ref", "refs/remotes/origin/"+old.Branch, head)
+				t.Cleanup(func() { git("remote", "remove", "origin") })
+			case "surviving task branch":
+				git("update-ref", "refs/heads/"+old.Branch, head)
+				t.Cleanup(func() { git("update-ref", "-d", "refs/heads/"+old.Branch) })
+				want = head
+			case "missing tip with retained parent":
+				art["commit_ids"] = []string{fixtureHead, head}
+				want = head
+			case "divergent retained commits":
+				old.ShippedCommit = head
+				old.WorkspaceCommit = git("commit-tree", tree, "-p", base, "-m", "alternative task head")
 			case "writable":
 				old.Launcher.ReadOnly = false
 			case "legacy guard":
@@ -694,12 +723,15 @@ func TestNoPRRecoveryRequiresImmutableCheckoutAtVerifiedCommit(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, pr, err := (Paddock{Binary: bin}).RecoveryBase(testContext, old)
-			if name == "verified" || name == "writable" {
-				if err != nil || got != base || pr != "" {
+			switch name {
+			case "verified", "writable", "artifact commit", "patch", "untracked", "retained head differs", "shipped head differs", "partial inventory", "surviving task branch", "missing tip with retained parent", "cached published branch", "unrelated remote", "retained head without base":
+				if err != nil || got != want || pr != "" {
 					t.Fatal(got, pr, err)
 				}
-			} else if err == nil || got != "" || pr != "" {
-				t.Fatal("ambiguous base accepted", got, pr)
+			default:
+				if err == nil || got != "" || pr != "" {
+					t.Fatal("ambiguous base accepted", got, pr)
+				}
 			}
 		})
 	}

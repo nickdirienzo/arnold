@@ -108,34 +108,118 @@ func guardedInvestigation(t Task) bool {
 	return imageDigest.MatchString(digest) && slices.Equal(t.Provenance.Capabilities, []string{"repository.read", "analysis", "github.read"})
 }
 
-func verifyLocalCommit(ctx context.Context, repo, base string) error {
-	if !filepath.IsAbs(repo) || !commitID.MatchString(base) {
-		return errors.New("missing original repository or base")
-	}
-	cmd := exec.CommandContext(ctx, "git", "--no-replace-objects", "-C", repo, "cat-file", "-t", base)
+// Resolve only objects already present in the authenticated physical repo.
+func recoveryGit(ctx context.Context, repo string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-replace-objects", "-C", repo}, args...)...)
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull}
-	if out, err := cmd.Output(); err != nil || strings.TrimSpace(string(out)) != "commit" {
-		return errors.New("original base commit unavailable")
-	}
-	return nil
+	return cmd
 }
 
-// RecoveryBase identifies the recorded starting point. An empty PR result for
-// a writable launcher is only a candidate for an independent new request;
-// authorizedRecoveryBase gates its use at reservation, launch and release.
+// cat-file reports a missing object separately from a command failure or a
+// non-commit object. Only confirmed absence permits choosing an older commit.
+func availableTaskCommits(ctx context.Context, repo string, ids []string) (map[string]bool, error) {
+	present := make(map[string]bool)
+	var query []string
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if !commitID.MatchString(id) {
+			return nil, errors.New("invalid recorded task commit")
+		}
+		query = append(query, id)
+	}
+	cmd := recoveryGit(ctx, repo, "cat-file", "--batch-check=%(objecttype)")
+	cmd.Stdin = strings.NewReader(strings.Join(query, "\n") + "\n")
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, errors.New("cannot inspect recorded task commits")
+	}
+	types := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	if len(types) != len(query) {
+		return nil, errors.New("incomplete task commit inventory")
+	}
+	for i, id := range query {
+		switch types[i] {
+		case "commit":
+			present[id] = true
+		case id + " missing":
+		default:
+			return nil, errors.New("recorded object is not a task commit")
+		}
+	}
+	return present, nil
+}
+
+// A missing sandbox can leave only the original base. Prefer surviving commits
+// attributable to this task. Never adopt the repository's current default HEAD.
+func retainedRecoveryBase(ctx context.Context, t Task, commits []string) (string, string, error) {
+	if !filepath.IsAbs(t.Repo) {
+		return "", "", errors.New("original repository unavailable")
+	}
+	candidates := []string{t.BaseCommit, t.ShippedCommit, t.WorkspaceCommit}
+	// A sandbox may have pushed its branch without opening a PR. A cached
+	// remote-tracking ref is evidence only for the task's pinned repository.
+	local, remote := "refs/heads/"+t.Branch, "refs/remotes/origin/"+t.Branch
+	refs, err := recoveryGit(ctx, t.Repo, "for-each-ref", "--format=%(refname) %(objectname)", local, remote).Output()
+	if err != nil {
+		return "", "", errors.New("cannot inspect retained task branches")
+	}
+	for line := range strings.SplitSeq(strings.TrimSpace(string(refs)), "\n") {
+		ref, head, _ := strings.Cut(line, " ")
+		switch ref {
+		case local:
+			candidates = append(candidates, head)
+		case remote:
+			url, e := recoveryGit(ctx, t.Repo, "remote", "get-url", "origin").Output()
+			source := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(string(url)), ".git"))
+			repo := strings.ToLower(t.OpenShell.Repository)
+			if e == nil && (source == "https://github.com/"+repo || source == "git@github.com:"+repo || source == "ssh://git@github.com/"+repo) {
+				candidates = append(candidates, head)
+			}
+		}
+	}
+	present, err := availableTaskCommits(ctx, t.Repo, append(slices.Clone(candidates), commits...))
+	if err != nil {
+		return "", "", err
+	}
+	// Paddock lists HEAD first, including merges. Only the first surviving
+	// inventory commit represents the newest recoverable part of that snapshot.
+	for _, id := range commits {
+		if present[id] {
+			candidates = append(candidates, id)
+			break
+		}
+	}
+	base := ""
+	for _, head := range candidates {
+		if !present[head] || head == base {
+			continue
+		}
+		if base == "" {
+			base = head
+			continue
+		}
+		if err := recoveryGit(ctx, t.Repo, "merge-base", "--is-ancestor", base, head).Run(); err == nil {
+			base = head
+		} else if err := recoveryGit(ctx, t.Repo, "merge-base", "--is-ancestor", head, base).Run(); err != nil {
+			return "", "", errors.New("conflicting retained task branch history")
+		}
+	}
+	if base == "" {
+		return "", "", errors.New("no retained task commit available in the original repository")
+	}
+	return base, "", nil
+}
+
 func (p Paddock) RecoveryBase(ctx context.Context, t Task) (string, string, error) {
 	var art struct {
-		Task           string    `json:"task_id"`
-		Branch         string    `json:"branch"`
-		Base           string    `json:"base_commit"`
-		PRs            *[]string `json:"pull_requests"`
-		PRError        string    `json:"pull_requests_error"`
-		Commits        []string  `json:"commit_ids"`
-		Untracked      []string  `json:"untracked_files"`
-		Patch          string    `json:"patch"`
-		PatchError     string    `json:"patch_error"`
-		Available      *bool     `json:"workspace_available"`
-		WorkspaceError string    `json:"workspace_error"`
+		Task    string    `json:"task_id"`
+		Branch  string    `json:"branch"`
+		Base    string    `json:"base_commit"`
+		PRs     *[]string `json:"pull_requests"`
+		PRError string    `json:"pull_requests_error"`
+		Commits []string  `json:"commit_ids"`
 	}
 	if t.OpenShell == nil || t.OpenShell.Provider == "" || !githubName.MatchString(t.OpenShell.Repository) || t.Branch != "paddock/"+t.ID || !commitID.MatchString(t.BaseCommit) {
 		return "", "", errors.New("unknown repository provenance")
@@ -144,23 +228,10 @@ func (p Paddock) RecoveryBase(ctx context.Context, t Task) (string, string, erro
 		return "", "", errors.New("PR inventory unavailable")
 	}
 	if len(*art.PRs) == 0 && len(t.PullRequests) == 0 {
-		// A missing sandbox yields empty artifact arrays even if it contained
-		// work. Use the verified guard as evidence about the repository only.
-		if (t.WorkspaceCommit != "" && t.WorkspaceCommit != t.BaseCommit) || (t.ShippedCommit != "" && t.ShippedCommit != t.BaseCommit) {
-			return "", "", errors.New("unverified read-only checkout or evidence of unpublished work")
+		if t.Launcher.ReadOnly && !guardedInvestigation(t) {
+			return "", "", errors.New("unverified investigation guard")
 		}
-		if (art.Available != nil && *art.Available && art.WorkspaceError != "") || len(art.Commits) != 0 || len(art.Untracked) != 0 || art.Patch != "" || art.PatchError != "" {
-			return "", "", errors.New("unexpected read-only repository artifacts")
-		}
-		if t.Launcher.ReadOnly {
-			if !guardedInvestigation(t) || art.Available == nil || art.Commits == nil || art.Untracked == nil {
-				return "", "", errors.New("incomplete guarded investigation inventory")
-			}
-			if err := verifyLocalCommit(ctx, t.Repo, t.BaseCommit); err != nil {
-				return "", "", err
-			}
-		}
-		return t.BaseCommit, "", nil
+		return retainedRecoveryBase(ctx, t, art.Commits)
 	}
 	if len(*art.PRs) != 1 {
 		return "", "", errors.New("no unique published PR head")
