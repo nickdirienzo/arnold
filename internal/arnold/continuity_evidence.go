@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -93,13 +94,33 @@ var commitID = regexp.MustCompile("^[0-9a-f]{40}$")
 var githubName = regexp.MustCompile("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 var prNumber = regexp.MustCompile("^[1-9][0-9]*$")
 
+// Paddock records guard version 5 and the derived image digest after verifying
+// the seeded, root-owned repository and enforcing the investigation sandbox.
+func guardedInvestigation(t Task) bool {
+	sb := t.OpenShell
+	if t.Runtime != "openshell" || !t.Launcher.ReadOnly || sb == nil || !sb.Ready || !sb.Guard || sb.GuardVersion != 5 || !imageDigest.MatchString(sb.Image) {
+		return false
+	}
+	_, digest, named := strings.Cut(sb.Config.Image, "@")
+	if !named {
+		digest = sb.Config.Image
+	}
+	return imageDigest.MatchString(digest) && slices.Equal(t.Provenance.Capabilities, []string{"repository.read", "analysis", "github.read"})
+}
+
 func (p Paddock) RecoveryBase(ctx context.Context, t Task) (string, string, error) {
 	var art struct {
-		Task    string    `json:"task_id"`
-		Branch  string    `json:"branch"`
-		Base    string    `json:"base_commit"`
-		PRs     *[]string `json:"pull_requests"`
-		PRError string    `json:"pull_requests_error"`
+		Task           string    `json:"task_id"`
+		Branch         string    `json:"branch"`
+		Base           string    `json:"base_commit"`
+		PRs            *[]string `json:"pull_requests"`
+		PRError        string    `json:"pull_requests_error"`
+		Commits        []string  `json:"commit_ids"`
+		Untracked      []string  `json:"untracked_files"`
+		Patch          string    `json:"patch"`
+		PatchError     string    `json:"patch_error"`
+		Available      *bool     `json:"workspace_available"`
+		WorkspaceError string    `json:"workspace_error"`
 	}
 	if t.OpenShell == nil || t.OpenShell.Provider == "" || !githubName.MatchString(t.OpenShell.Repository) || t.Branch != "paddock/"+t.ID || !commitID.MatchString(t.BaseCommit) {
 		return "", "", errors.New("unknown repository provenance")
@@ -108,6 +129,22 @@ func (p Paddock) RecoveryBase(ctx context.Context, t Task) (string, string, erro
 		return "", "", errors.New("PR inventory unavailable")
 	}
 	if len(*art.PRs) == 0 && len(t.PullRequests) == 0 && t.Launcher.ReadOnly {
+		// A missing sandbox yields empty artifact arrays even if it contained
+		// work. Use the verified guard as evidence about the repository only.
+		if !guardedInvestigation(t) || (t.WorkspaceCommit != "" && t.WorkspaceCommit != t.BaseCommit) || (t.ShippedCommit != "" && t.ShippedCommit != t.BaseCommit) {
+			return "", "", errors.New("unverified read-only checkout or evidence of unpublished work")
+		}
+		if art.Available == nil || (*art.Available && art.WorkspaceError != "") || art.Commits == nil || art.Untracked == nil || len(art.Commits) != 0 || len(art.Untracked) != 0 || art.Patch != "" || art.PatchError != "" {
+			return "", "", errors.New("unexpected read-only repository artifacts")
+		}
+		if !filepath.IsAbs(t.Repo) {
+			return "", "", errors.New("missing original repository path")
+		}
+		cmd := exec.CommandContext(ctx, "git", "--no-replace-objects", "-C", t.Repo, "cat-file", "-t", t.BaseCommit)
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull}
+		if out, err := cmd.Output(); err != nil || strings.TrimSpace(string(out)) != "commit" {
+			return "", "", errors.New("pinned investigation commit unavailable in original repository")
+		}
 		return t.BaseCommit, "", nil
 	}
 	if len(*art.PRs) != 1 {

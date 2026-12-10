@@ -428,6 +428,11 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 		if err != nil {
 			return false, err
 		}
+		if len(candidates) > 0 && !repoAvailable {
+			// An unavailable lookup cannot establish that a bound task belongs
+			// to another repository. Keep this receipt at the head of its root.
+			return false, fmt.Errorf("cannot verify bound investigation repository")
+		}
 		for _, candidate := range candidates {
 			if pin && candidate.Key != row.Key {
 				continue
@@ -436,7 +441,7 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 			if err != nil {
 				return false, err
 			}
-			if (task.Session.Agent != "" && task.Session.Agent != agent) || !repoAvailable || !matchesRepository(task, resolved) {
+			if (task.Session.Agent != "" && task.Session.Agent != agent) || !matchesRepository(task, resolved) {
 				continue
 			}
 			chosen := candidate
@@ -514,6 +519,18 @@ func (a *Agent) dispatch(ctx context.Context, row Receipt) (bool, error) {
 
 	if p.Prepared == nil {
 		lines := []string{}
+		// An already-installed successor can still have the old bootstrap wait
+		// in its conversation. Reaffirm the release on fresh Arnold admissions;
+		// never change a frozen body which Paddock may have received.
+		if target != nil && target.Key == row.Key && matchesRecoveryLaunch(targetTask, row.Key, targetTask.Provenance.Context["predecessor"]) {
+			var installed bool
+			if err := a.Store.db.QueryRow("SELECT EXISTS(SELECT 1 FROM continuity WHERE key=? AND predecessor=? AND successor=?)", row.Key, targetTask.Provenance.Context["predecessor"], target.Task).Scan(&installed); err != nil {
+				return false, err
+			}
+			if installed {
+				lines = append(lines, bootstrapRelease)
+			}
+		}
 		contextText := ""
 		files := append([]SlackFile{}, e.Files...)
 		imageChat, hasImages := a.Slack.(ImageChat)

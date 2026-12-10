@@ -301,6 +301,8 @@ type Task struct {
 	Prompt             string          `json:"prompt"`
 	Idle               *IdleCheckpoint `json:"idle,omitempty"`
 	WorkspaceRemovedAt string          `json:"workspace_removed_at,omitempty"`
+	WorkspaceCommit    string          `json:"workspace_commit,omitempty"`
+	ShippedCommit      string          `json:"shipped_commit,omitempty"`
 	Archive            struct {
 		Phase string `json:"phase"`
 	} `json:"archive,omitempty"`
