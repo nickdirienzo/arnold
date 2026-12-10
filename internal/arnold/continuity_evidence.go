@@ -20,7 +20,7 @@ import (
 type recoveryEvidence interface {
 	repoResolver
 	CheckRecoveryLauncher(context.Context, Task) error
-	CheckRecoveryOwners(context.Context, Task, string) error
+	CheckRecoveryOwners(context.Context, Task, string, ...*Store) error
 	SandboxAbsent(context.Context, Task) (bool, error)
 	RecoveryBase(context.Context, Task) (string, string, error)
 }
@@ -108,6 +108,21 @@ func guardedInvestigation(t Task) bool {
 	return imageDigest.MatchString(digest) && slices.Equal(t.Provenance.Capabilities, []string{"repository.read", "analysis", "github.read"})
 }
 
+func verifyLocalCommit(ctx context.Context, repo, base string) error {
+	if !filepath.IsAbs(repo) || !commitID.MatchString(base) {
+		return errors.New("missing original repository or base")
+	}
+	cmd := exec.CommandContext(ctx, "git", "--no-replace-objects", "-C", repo, "cat-file", "-t", base)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull}
+	if out, err := cmd.Output(); err != nil || strings.TrimSpace(string(out)) != "commit" {
+		return errors.New("original base commit unavailable")
+	}
+	return nil
+}
+
+// RecoveryBase identifies the recorded starting point. An empty PR result for
+// a writable launcher is only a candidate for an independent new request;
+// authorizedRecoveryBase gates its use at reservation, launch and release.
 func (p Paddock) RecoveryBase(ctx context.Context, t Task) (string, string, error) {
 	var art struct {
 		Task           string    `json:"task_id"`
@@ -128,22 +143,22 @@ func (p Paddock) RecoveryBase(ctx context.Context, t Task) (string, string, erro
 	if err := p.call(ctx, []string{"artifacts", t.ID, "--json"}, &art, 8<<20); err != nil || art.Task != t.ID || art.Branch != t.Branch || art.Base != t.BaseCommit || art.PRs == nil || art.PRError != "" {
 		return "", "", errors.New("PR inventory unavailable")
 	}
-	if len(*art.PRs) == 0 && len(t.PullRequests) == 0 && t.Launcher.ReadOnly {
+	if len(*art.PRs) == 0 && len(t.PullRequests) == 0 {
 		// A missing sandbox yields empty artifact arrays even if it contained
 		// work. Use the verified guard as evidence about the repository only.
-		if !guardedInvestigation(t) || (t.WorkspaceCommit != "" && t.WorkspaceCommit != t.BaseCommit) || (t.ShippedCommit != "" && t.ShippedCommit != t.BaseCommit) {
+		if (t.WorkspaceCommit != "" && t.WorkspaceCommit != t.BaseCommit) || (t.ShippedCommit != "" && t.ShippedCommit != t.BaseCommit) {
 			return "", "", errors.New("unverified read-only checkout or evidence of unpublished work")
 		}
-		if art.Available == nil || (*art.Available && art.WorkspaceError != "") || art.Commits == nil || art.Untracked == nil || len(art.Commits) != 0 || len(art.Untracked) != 0 || art.Patch != "" || art.PatchError != "" {
+		if (art.Available != nil && *art.Available && art.WorkspaceError != "") || len(art.Commits) != 0 || len(art.Untracked) != 0 || art.Patch != "" || art.PatchError != "" {
 			return "", "", errors.New("unexpected read-only repository artifacts")
 		}
-		if !filepath.IsAbs(t.Repo) {
-			return "", "", errors.New("missing original repository path")
-		}
-		cmd := exec.CommandContext(ctx, "git", "--no-replace-objects", "-C", t.Repo, "cat-file", "-t", t.BaseCommit)
-		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull}
-		if out, err := cmd.Output(); err != nil || strings.TrimSpace(string(out)) != "commit" {
-			return "", "", errors.New("pinned investigation commit unavailable in original repository")
+		if t.Launcher.ReadOnly {
+			if !guardedInvestigation(t) || art.Available == nil || art.Commits == nil || art.Untracked == nil {
+				return "", "", errors.New("incomplete guarded investigation inventory")
+			}
+			if err := verifyLocalCommit(ctx, t.Repo, t.BaseCommit); err != nil {
+				return "", "", err
+			}
 		}
 		return t.BaseCommit, "", nil
 	}
@@ -203,22 +218,74 @@ func verifiedHead(r io.Reader, repo, branch, url string) (string, error) {
 	return pr.Head.SHA, nil
 }
 
-// Paddock has no scoped successor lookup. Decode only registry identifiers,
-// never send task lists, prompts or other investigations to Slack or a model.
-// Any plausible competing task requires an explicit operator decision.
-func (p Paddock) CheckRecoveryOwners(ctx context.Context, t Task, external string) error {
-	var rows *[]struct {
-		ID, Repo   string
-		Created    string `json:"created_at"`
-		OpenShell  *struct{ Repository string }
-		Provenance struct {
-			External  string `json:"external_id"`
-			Context   struct{ Predecessor string }
-			Caller    string
-			Requester string
-			Source    string `json:"requester_source"`
-		}
+// Only identifiers needed to reconcile reservations enter Arnold.
+type ownerThread struct {
+	Team, Channel, Predecessor string
+	ThreadTS                   string `json:"thread_ts"`
+	MessageTS                  string `json:"message_ts"`
+}
+type recoveryOwner struct {
+	ID, Repo   string
+	Created    string `json:"created_at"`
+	OpenShell  *struct{ Repository string }
+	Provenance struct {
+		External                                       string `json:"external_id"`
+		Context                                        ownerThread
+		Caller, Requester, Identity, Launcher, Profile string
+		Source                                         string `json:"requester_source"`
 	}
+}
+
+// A registry label alone isn't a Slack admission. Corroborate the other
+// owner's immutable launch against Arnold's own database, including the gap
+// between a successful external launch and the durable successor switch.
+func (s *Store) independentOwner(ctx context.Context, item recoveryOwner, old Task) bool {
+	v := item.Provenance
+	c := v.Context
+	thread, msg := c.ThreadTS, c.MessageTS
+	team, ch := c.Team, c.Channel
+	key := team + ":" + ch + ":" + thread
+	orig := old.Provenance.Context
+	if team != orig["team"] || !channelID.MatchString(ch) || !slackTimestamp.MatchString(thread) || !slackTimestamp.MatchString(msg) || ch == orig["channel"] && thread == orig["thread_ts"] || v.Caller != old.Provenance.Caller || v.Source != "arnold-slack" || v.Requester == "" || v.Identity == "" {
+		return false
+	}
+	profile := v.Launcher
+	if profile == "" {
+		profile = v.Profile
+	}
+	if profile == "" {
+		return false
+	}
+	parent := c.Predecessor
+	origin := v.External == Hash(team+":"+ch+":"+msg)
+	recovery := parent != "" && parent != old.ID && v.External == recoveryLaunchID(key, parent)
+	if !origin && !recovery {
+		return false
+	}
+	var proven bool
+	err := s.db.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM thread_tasks WHERE task=? AND key!=?)
+ AND NOT EXISTS(SELECT 1 FROM receipts WHERE task=? AND key!=?)
+ AND NOT EXISTS(SELECT 1 FROM observations WHERE task LIKE 'uncertain:%' AND status=?)
+ AND (EXISTS(SELECT 1 FROM receipts r JOIN thread_tasks b ON b.key=r.key AND b.task=r.task
+ WHERE ? AND r.key=? AND r.task=? AND r.id=? AND r.phase IN ('accepted','done') AND b.actor=? AND b.identity=? AND b.profile=?)
+ OR EXISTS(SELECT 1 FROM continuity h JOIN thread_tasks b ON b.key=h.key AND b.task=h.predecessor
+ WHERE ? AND h.key=? AND h.predecessor=? AND b.actor=? AND b.identity=? AND b.profile=?
+ AND (h.successor=? OR (h.successor IS NULL AND json_extract(h.plan,'$.ExternalID')=?
+ AND EXISTS(SELECT 1 FROM receipts r WHERE r.id=h.receipt AND r.key=h.key AND r.phase='pending' AND json_extract(r.payload,'$.prepared.target.task')=h.predecessor)))))`,
+		item.ID, key, item.ID, key, item.ID, origin, key, item.ID, v.External, v.Requester, v.Identity, profile, recovery, key, parent, v.Requester, v.Identity, profile, item.ID, v.External).Scan(&proven)
+	return err == nil && proven
+}
+
+// Without Arnold's ledger, keep potential other owners unresolved.
+func (p Paddock) CheckRecoveryOwners(ctx context.Context, t Task, external string, ledger ...*Store) error {
+	if len(ledger) > 1 {
+		return errors.New("ambiguous ownership ledger")
+	}
+	var store *Store
+	if len(ledger) == 1 {
+		store = ledger[0]
+	}
+	var rows *[]recoveryOwner
 	if err := p.call(ctx, []string{"tasks", "--json"}, &rows, 16<<20); err != nil || rows == nil {
 		return errors.New("owner inventory incomplete")
 	}
@@ -226,16 +293,27 @@ func (p Paddock) CheckRecoveryOwners(ctx context.Context, t Task, external strin
 	if err != nil {
 		return errors.New("unknown predecessor creation time")
 	}
-	found := false
+	found, reserved := false, ""
+	o := t.Provenance
 	for _, item := range *rows {
 		if item.ID == t.ID {
 			found = true
 			continue
 		}
-		if item.Repo == "" || item.ID == "" {
+		if item.ID == "" || item.Repo == "" {
 			return errors.New("unknown task ownership")
 		}
-		if item.Repo != t.Repo && (item.OpenShell == nil || !strings.EqualFold(item.OpenShell.Repository, t.OpenShell.Repository)) {
+		v := item.Provenance
+		c := v.Context
+		same := item.Repo == t.Repo || item.OpenShell != nil && t.OpenShell != nil && strings.EqualFold(item.OpenShell.Repository, t.OpenShell.Repository)
+		if c.Predecessor == t.ID || v.External == external {
+			if reserved != "" || !same || v.External != external || c.Predecessor != t.ID || v.Source != "arnold-slack" || v.Requester != o.Requester || v.Caller != o.Caller || v.Identity != o.Identity || v.Launcher != o.Launcher || c.Team != o.Context["team"] || c.Channel != o.Context["channel"] || c.ThreadTS != o.Context["thread_ts"] || c.MessageTS != o.Context["message_ts"] {
+				return errors.New("conflicting successor reservation")
+			}
+			reserved = item.ID
+			continue
+		}
+		if !same {
 			continue
 		}
 		stamp, err := time.Parse(time.RFC3339Nano, item.Created)
@@ -245,14 +323,22 @@ func (p Paddock) CheckRecoveryOwners(ctx context.Context, t Task, external strin
 		if stamp.Before(created) {
 			continue
 		}
-		v := item.Provenance
-		if v.External == external && v.Context.Predecessor == t.ID && v.Caller == t.Provenance.Caller && v.Requester == t.Provenance.Requester && v.Source == "arnold-slack" {
+		if store != nil && store.independentOwner(ctx, item, t) {
 			continue
 		}
 		return errors.New("another possible repository owner exists")
 	}
 	if !found {
 		return errors.New("incomplete owner inventory")
+	}
+	if store != nil {
+		var installed string
+		if err := store.db.QueryRowContext(ctx, "SELECT COALESCE((SELECT successor FROM continuity WHERE predecessor=?),'')", t.ID).Scan(&installed); err != nil {
+			return err
+		}
+		if installed != "" && installed != reserved {
+			return errors.New("installed successor missing or conflicting")
+		}
 	}
 	return nil
 }

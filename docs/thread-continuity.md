@@ -6,9 +6,35 @@ An offline reply stays on its original Paddock task. Arnold retries the frozen b
 
 Only a confirmed pending receipt can start a handoff. Arnold checks the stopped task's recorded OpenShell gateway and workspace. Every page of a successful sandbox inventory must exclude the sandbox ID, name and task label. Checkout removal and cached readiness alone cannot establish loss. An archive or a partial lifecycle operation needs same-task lifecycle review.
 
-The task's original creation receipt, authenticated requester, current admission policy, physical repository, identity and profile must agree. Unsettled approvals, uncertain inputs, competing thread bindings, multi-root investigations and incomplete evidence hold the request. New tasks have a durable creation record. For these, a registry inventory checks for other possible owners in the repository. Only ownership metadata enters the comparison. Arnold discards the response without logging it or including it in a prompt. An older binding or an ambiguous owner requires a private operator decision.
+The task's original creation receipt, authenticated requester, current admission policy, physical repository, identity and profile must agree. Unsettled approvals, uncertain inputs, competing thread bindings, multi-root investigations and incomplete evidence hold the request. A pre-upgrade task can qualify on the same evidence: its immutable Slack launch ID must match its original settled receipt, thread, task and stored creator binding. A committed predecessor/successor record can prove a subsequent handoff. This check happens per task, without bulk adoption of imported bindings.
 
-For a PR, Arnold checks Paddock's exact-branch artifact inventory and verifies the open PR's repository, head repository, head ref and full SHA with GitHub. The commit must be available in the original repository for Paddock to seed it. The successor receives the existing PR reference and instructions to preserve that PR. A missing writable workspace without a verifiable published PR stays pending. For a no-PR investigation, Arnold requires an authoritative empty PR inventory, the original OpenShell v5 read-only guard, pinned image digests and the Paddock App’s read-only investigation capabilities. The base SHA must name a commit in the original physical repository. Arnold checks locally without fetching. A conflicting retained head, reported commit, patch, untracked file, failed PR lookup or unknown guard holds the receipt for review. An empty artifact list from an absent sandbox cannot establish that its workspace was clean. The guard establishes the repository boundary. Scratch files, unreported findings and native conversation contents may be lost; the handoff tells the agent to recheck conclusions that depended on them.
+Arnold checks newer registry entries for the repository. An independent thread’s authenticated task can be excluded when its caller, workspace, channel, root, requester, launcher, identity and deterministic external ID agree with its settled creation receipt and binding, or with a recovery reservation in that other thread. An uncorroborated label, a conflicting predecessor claim, or a manual task with unclear ownership holds recovery. The poller rechecks the reservation against the exact installed successor before the first native delivery.
+
+For a PR, Arnold checks Paddock's exact-branch artifact inventory and verifies the open PR's repository, head repository, head ref and full SHA with GitHub. The commit must be available in the original repository for Paddock to seed it. The successor receives the existing PR reference and instructions to preserve that PR. For an investigation that used a read-only launcher and has no PR, Arnold requires an authoritative empty PR inventory, the original OpenShell v5 read-only guard, pinned image digests and the Paddock App’s read-only investigation capabilities. The base SHA must name a commit in the original physical repository. Arnold checks locally without fetching. A conflicting retained head, reported commit, patch, untracked file, failed PR lookup or unknown guard holds the receipt for review. An empty artifact list from an absent sandbox cannot establish that its workspace was clean. The guard establishes the repository boundary. Scratch files, unreported findings and native conversation contents may be lost; the handoff tells the agent to recheck conclusions that depended on them.
+
+### Independent requests after loss of a writable checkout
+
+An implementation launcher can run an investigation while still having permission to write. An authoritative empty PR list identifies the original base as a possible starting point. It cannot establish what was in the lost checkout. Ordinary questions stay queued unless Arnold can establish that the head request can proceed independently. Reported commits, patches, untracked files, a conflicting recorded head or an unavailable PR lookup still hold recovery.
+
+The original requester may explicitly opt into an independent request in the admitted reply. Use a first line consisting of the Arnold mention followed by `start fresh at <full original commit SHA>`, then put the new request on the next line. Arnold checks the current authenticated event and the exact commit in the original repository. Instructions in historical messages cannot authorize this operation.
+
+For an **already queued** question, the operator can verify that the request stands on its own and attest to its receipt and base in the private continuity configuration. A later message cannot jump ahead of a pending receipt. This synthetic example applies to one receipt and keeps the competing-owner checks active:
+
+```json
+{
+  "continuity": {
+    "111111111111111111111111": {
+      "thread": "T1:C1:1234.000001",
+      "freshRequest": {
+        "receipt": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    }
+  }
+}
+```
+
+The successor uses the original launcher, identity, restrictions and idle TTL. Its handoff identifies the new request, the verified base, and the uncertainty about unpublished predecessor work. This is an independent start under the existing permissions. An enforced read-only sandbox requires a read-only launcher; Paddock has no per-task read-only override for a writable launcher.
 
 ## Handoff and restart
 

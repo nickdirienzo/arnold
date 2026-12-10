@@ -35,7 +35,7 @@ func (p *continuityRuntime) SandboxAbsent(context.Context, Task) (bool, error) {
 func (p *continuityRuntime) RecoveryBase(context.Context, Task) (string, string, error) {
 	return fixtureHead, "https://github.com/example/project/pull/12", p.headErr
 }
-func (p *continuityRuntime) CheckRecoveryOwners(context.Context, Task, string) error {
+func (p *continuityRuntime) CheckRecoveryOwners(context.Context, Task, string, ...*Store) error {
 	return p.ownersErr
 }
 func (p *continuityRuntime) CheckRecoveryLauncher(context.Context, Task) error { return p.launcherErr }
@@ -208,7 +208,7 @@ func TestContinuityRequiresConfirmedLossAndOwnership(t *testing.T) {
 			case "approval":
 				old.Blocked = true
 			case "unknown owner":
-				if _, err := f.a.Store.db.Exec("DELETE FROM managed_tasks"); err != nil {
+				if _, err := f.a.Store.db.Exec("DELETE FROM receipts WHERE task='task1'"); err != nil {
 					t.Fatal(err)
 				}
 			case "other task":
@@ -692,7 +692,7 @@ func TestNoPRRecoveryRequiresImmutableCheckoutAtVerifiedCommit(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, pr, err := (Paddock{Binary: bin}).RecoveryBase(testContext, old)
-			if name == "verified" {
+			if name == "verified" || name == "writable" {
 				if err != nil || got != base || pr != "" {
 					t.Fatal(got, pr, err)
 				}
