@@ -78,6 +78,7 @@ func OpenStore(path string) (s *Store, err error) {
  CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY,key TEXT,payload TEXT,phase TEXT DEFAULT 'pending',task TEXT,notice TEXT);
  CREATE TABLE IF NOT EXISTS held_receipts(id TEXT PRIMARY KEY,task TEXT NOT NULL,payload TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS managed_tasks(task TEXT PRIMARY KEY);
+ CREATE TABLE IF NOT EXISTS count_continuations(task TEXT PRIMARY KEY,base TEXT NOT NULL,conversation TEXT NOT NULL,generation INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS continuity(predecessor TEXT PRIMARY KEY,receipt TEXT NOT NULL UNIQUE,key TEXT NOT NULL,plan TEXT,successor TEXT UNIQUE);
  CREATE TABLE IF NOT EXISTS observations (task TEXT PRIMARY KEY,status TEXT);
  CREATE TABLE IF NOT EXISTS output_cursors (task TEXT PRIMARY KEY,cursor TEXT NOT NULL);

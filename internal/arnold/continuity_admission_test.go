@@ -15,7 +15,7 @@ import (
 func inventoryFixture(t *testing.T) Paddock {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "paddock")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\ncase \"$*\" in 'artifacts task1 --json') cat \"$0.artifacts\";; 'tasks --json') cat \"$0.tasks\";; *) exit 1;; esac\n"), 0700); err != nil {
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\ncase \"$*\" in 'artifacts task1 --json') cat \"$0.artifacts\";; 'launcher show investigation --json') cat \"$0.launcher\";; 'tasks --json') cat \"$0.tasks\";; *) exit 1;; esac\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	return Paddock{Binary: bin}
@@ -50,15 +50,36 @@ func otherThreadOwner(t *testing.T, f *agentFixture, old Task, i int) recoveryOw
 
 type morningRuntime struct {
 	*continuityRuntime
-	cli    Paddock
-	repo   string
-	owners []recoveryOwner
+	cli        Paddock
+	repo       string
+	owners     []recoveryOwner
+	guardFault string
+}
+
+func (p *morningRuntime) CheckCountLauncher(ctx context.Context, t Task) error {
+	return p.cli.CheckCountLauncher(ctx, t)
 }
 
 func (p *morningRuntime) Run(ctx context.Context, o RunOptions) (Task, error) {
 	n, err := p.continuityRuntime.Run(ctx, o)
 	if err != nil {
 		return n, err
+	}
+	if o.Profile == countLauncher {
+		n.Launcher.ReadOnly = true
+		n.Provenance.Launcher, n.Provenance.Profile = o.Profile, ""
+		n.Provenance.Capabilities = []string{"repository.read", "analysis", "github.read"}
+		n.OpenShell.Guard, n.OpenShell.GuardVersion = true, 5
+		n.OpenShell.Image = "sha256:" + strings.Repeat("c", 64)
+		switch p.guardFault {
+		case "missing guard":
+			n.OpenShell.Guard = false
+		case "broader capabilities":
+			n.Provenance.Capabilities = append(n.Provenance.Capabilities, "github.write")
+		case "different policy":
+			n.OpenShell.Config.Policy = "/fixture/other-policy"
+		}
+		p.tasks[n.ID] = n
 	}
 	row := recoveryOwner{ID: n.ID, Repo: n.Repo, Created: "2026-12-03T00:00:00Z"}
 	v := &row.Provenance
@@ -78,10 +99,39 @@ func (p *morningRuntime) CheckRecoveryOwners(ctx context.Context, t Task, key st
 	return p.cli.CheckRecoveryOwners(ctx, t, key, db...)
 }
 
+// Ordinary native turns produce public output only after bootstrap release.
+type countAnswerRuntime struct {
+	*morningRuntime
+	turns *waitingInvestigation
+}
+
+func (p *countAnswerRuntime) Message(ctx context.Context, task, body, receipt string) (MessageReceipt, error) {
+	if p.guardFault == "uncertain first count" && task == p.successor {
+		r, err := p.continuityRuntime.Message(ctx, task, body, receipt)
+		r.Status = "uncertain"
+		return r, err
+	}
+	r, err := p.turns.Message(ctx, task, body, receipt)
+	if err == nil && r.Status == "delivered" && p.turns.released {
+		events := p.turns.answers
+		answer := "There are 7 fixture records."
+		if strings.Contains(body, "Check the example domain.") {
+			answer = "There are 3 fixture records for the example domain."
+		}
+		events[len(events)-2].Text = answer
+	}
+	return r, err
+}
+func (p *countAnswerRuntime) Output(ctx context.Context, id, cursor string) (OutputPage, error) {
+	return p.turns.Output(ctx, id, cursor)
+}
+
 func TestLegacyWritableInvestigationWithIndependentNewRequest(t *testing.T) {
-	for _, mode := range []string{"scoped receipt", "creator instruction", "ordinary question", "different receipt", "different creator", "missing creation receipt", "approval revoked before release", "changed owner before release", "missing successor before release", "competitor before release"} {
+	for _, mode := range []string{"scoped receipt", "creator instruction", "ordinary question", "uncertain first count", "edit", "ambiguous resume", "unknown capabilities", "reduced capabilities", "writable investigation launcher", "missing guard", "broader capabilities", "different policy", "conflicting count owner", "different receipt", "different creator", "missing creation receipt", "approval revoked before release", "changed owner before release", "missing successor before release", "competitor before release"} {
 		t.Run(mode, func(t *testing.T) {
-			f, p, _ := newContinuity(t)
+			f := newFixture(t)
+			f.a.Config.Agent = "claude"
+			f, p, chat := bindContinuityFixture(f)
 			old := p.tasks["task1"]
 			old.Repo = t.TempDir()
 			git := func(args ...string) string {
@@ -96,8 +146,19 @@ func TestLegacyWritableInvestigationWithIndependentNewRequest(t *testing.T) {
 			git("commit", "--allow-empty", "-m", "base")
 			old.BaseCommit = git("rev-parse", "HEAD")
 			old.CreatedAt = "2026-12-01T00:00:00Z"
+			old.Provenance.Capabilities = append(old.Provenance.Capabilities, "github.read", "github.write", "pull_request.create")
+			if mode == "unknown capabilities" {
+				old.Provenance.Capabilities = append(old.Provenance.Capabilities, "unknown")
+			}
+			if mode == "reduced capabilities" {
+				old.Provenance.Capabilities = []string{"repository.read", "github.read"}
+			}
+			old.OpenShell.Config.Gateway, old.OpenShell.Config.Workspace = "fixture", "fixture"
+			old.OpenShell.Config.Policy = "/fixture/network-policy"
+			old.OpenShell.Config.Image = "example.invalid/base@sha256:" + strings.Repeat("b", 64)
 			p.tasks[old.ID] = old
 			cli := inventoryFixture(t)
+			fixtureJSON(t, cli.Binary+".launcher", map[string]any{"runtime": "openshell", "read_only": mode != "writable investigation launcher", "model": old.Launcher.Model, "openshell": old.OpenShell.Config})
 			if _, err := f.a.Store.db.Exec("DELETE FROM managed_tasks"); err != nil {
 				t.Fatal(err)
 			}
@@ -106,15 +167,29 @@ func TestLegacyWritableInvestigationWithIndependentNewRequest(t *testing.T) {
 			for i := range 16 {
 				owners = append(owners, otherThreadOwner(t, f, old, i))
 			}
+			if mode == "conflicting count owner" {
+				owners = append(owners, recoveryOwner{ID: "unproven", Repo: old.Repo, Created: "2026-12-03T00:00:00Z"})
+			}
 			fixtureJSON(t, cli.Binary+".tasks", owners)
-			f.a.Paddock = &morningRuntime{p, cli, old.Repo, owners}
+			rt := &morningRuntime{p, cli, old.Repo, owners, mode}
+			f.a.Paddock = rt
+			answerer := &countAnswerRuntime{rt, &waitingInvestigation{continuityRuntime: p}}
+			if mode == "ordinary question" || mode == "uncertain first count" {
+				f.a.Paddock = answerer
+			}
 			f.a.Config.RequireMention = true
 			f.a.Config.Users["U3"] = f.a.Config.Users["U1"]
 			text, who := "<@UA> Latest count?", "U1"
 			if mode == "creator instruction" || mode == "different creator" || mode == "changed owner before release" || mode == "missing successor before release" || mode == "competitor before release" {
 				text = "<@UA> start fresh at " + old.BaseCommit + "\nCompute the latest count."
 			}
-			if mode == "different creator" {
+			switch mode {
+			case "edit":
+				text = "<@UA> Count the rows and update the file."
+			case "ambiguous resume":
+				text = "<@UA> Continue where you left off."
+			}
+			if mode == "different creator" || mode == "ordinary question" || mode == "uncertain first count" {
 				who = "U3"
 			}
 			first := f.receive(followup("21", who, text))
@@ -157,6 +232,51 @@ func TestLegacyWritableInvestigationWithIndependentNewRequest(t *testing.T) {
 			}
 			f.drain()
 			f.drain()
+			if mode == "uncertain first count" {
+				f.restart()
+				f.a.Paddock, f.a.Slack = answerer, chat
+				f.drain()
+				f.poll()
+				rows, err := f.a.Store.Pending()
+				var held bool
+				if e := f.a.Store.db.QueryRow("SELECT EXISTS(SELECT 1 FROM held_receipts WHERE id=? AND task=?)", first, p.successor).Scan(&held); e != nil {
+					t.Fatal(e)
+				}
+				if err != nil || !held || len(rows) != 1 || rows[0].ID != second || len(p.launches) != 1 || len(p.messages) != 2 || p.messages[1].ID != first || len(chat.events) != 0 {
+					t.Fatal("uncertain count replayed or overtaken")
+				}
+				return
+			}
+			if mode == "ordinary question" {
+				if len(p.launches) != 1 || p.launches[0].Profile != countLauncher || p.launches[0].Actor != "U1" || p.launches[0].Base != old.BaseCommit || len(p.messages) != 3 || p.messages[1].ID != first || p.messages[2].ID != second || bound(f, first) != p.successor || bound(f, second) != p.successor || !strings.Contains(p.messages[1].Text, "unpublished work is unknown") || !strings.Contains(p.messages[1].Text, "Current message from U3") {
+					t.Fatalf("count-only recovery: launches=%d messages=%v", len(p.launches), p.messages)
+				}
+				if len(f.a.Config.Continuity) != 0 || p.launches[0].Agent != "claude" || old.IdleTTL == "" || p.launches[0].IdleTTL != old.IdleTTL || strings.Contains(p.launches[0].Prompt, "historical") {
+					t.Fatal("unexpected authority or history in bootstrap")
+				}
+				f.poll()
+				f.restart()
+				f.a.Paddock, f.a.Slack = answerer, chat
+				f.receive(followup("21", who, text))
+				f.drain()
+				f.poll()
+				if len(chat.events) != 4 || len(chat.posts) != 0 || len(p.messages) != 3 || len(p.launches) != 1 {
+					t.Fatal("missing or duplicate count delivery", chat.events)
+				}
+				for i, want := range []string{"There are 7 fixture records.", "There are 3 fixture records for the example domain."} {
+					ev := chat.events[2*i]
+					if ev.Channel != "C1" || ev.ThreadTS != "1" || ev.Task != p.successor || ev.Text != want {
+						t.Fatal("wrong count destination or answer", ev)
+					}
+				}
+				edit := f.receive(followup("23", "U3", "<@UA> Modify the count implementation."))
+				f.drain()
+				rows, err := f.a.Store.Pending()
+				if err != nil || len(rows) != 1 || rows[0].ID != edit || len(p.messages) != 3 || len(p.launches) != 1 {
+					t.Fatal("writable request escaped independent scope")
+				}
+				return
+			}
 			if mode == "scoped receipt" || mode == "creator instruction" {
 				if len(p.launches) != 1 || p.launches[0].Base != old.BaseCommit || p.launches[0].Profile != old.Provenance.Launcher || len(p.messages) != 3 || p.messages[1].Task != p.successor || p.messages[2].Task != p.successor || p.messages[1].ID != first || p.messages[2].ID != second || !strings.HasPrefix(p.messages[1].Text, bootstrapRelease) || !strings.Contains(p.messages[1].Text, "unpublished work is unknown") {
 					t.Fatalf("new request recovery failed: launches=%d messages=%v", len(p.launches), p.messages)
@@ -172,14 +292,32 @@ func TestLegacyWritableInvestigationWithIndependentNewRequest(t *testing.T) {
 			if err != nil || len(rows) != 2 || rows[0].ID != first || rows[1].ID != second {
 				t.Fatal("pending work lost", err)
 			}
-			if strings.HasSuffix(mode, "before release") {
-				if len(p.launches) != 1 || len(p.messages) != 1 {
+			if strings.HasSuffix(mode, "before release") || mode == "missing guard" || mode == "broader capabilities" || mode == "different policy" {
+				if p.successor == "" || len(p.messages) != 1 {
 					t.Fatal("released revoked scope")
+				}
+				for _, launch := range p.launches {
+					if launch.ExternalID != p.launches[0].ExternalID || launch.Profile != p.launches[0].Profile {
+						t.Fatal("conflicting reservation on retry")
+					}
 				}
 			} else if len(p.launches) != 0 {
 				t.Fatal("unproven handoff launched")
 			}
 		})
+	}
+}
+
+func TestIndependentCountQuestions(t *testing.T) {
+	for _, text := range []string{"Latest count?", "Can you get the current count?", "How many active accounts are there for example.test?", "What's the count for the example domain?"} {
+		if !countRequest.MatchString(strings.ToLower(text)) {
+			t.Errorf("missed count: %q", text)
+		}
+	}
+	for _, text := range []string{"Continue the count", "Count for the patch?", "How many edits are in my lost workspace?", "Latest count? Then open a PR.", "Latest count?\nResume editing."} {
+		if countRequest.MatchString(strings.ToLower(text)) {
+			t.Errorf("accepted mixed or workspace-dependent input: %q", text)
+		}
 	}
 }
 

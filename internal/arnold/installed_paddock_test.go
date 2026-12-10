@@ -420,3 +420,23 @@ func TestInstalledHandoffInventoryAndRetention(t *testing.T) {
 	}
 	t.Logf("installed Paddock retained one checkout, one unique commit and %d unpublished bytes; preview: %s", len(preserved), r.Reason)
 }
+
+func TestInstalledPaddockCountLauncherPolicy(t *testing.T) {
+	binary := os.Getenv("ARNOLD_PADDOCK_TEST_BIN")
+	if binary == "" {
+		t.Skip("set ARNOLD_PADDOCK_TEST_BIN to check the investigation launcher")
+	}
+	home := t.TempDir()
+	t.Setenv("PADDOCK_HOME", home)
+	c := sandboxConfig{Gateway: "fixture", Workspace: "test", Binary: "/fixture/openshell", Policy: "/fixture/policy", Image: "sha256:" + strings.Repeat("a", 64), Providers: map[string]string{"claude": "fixture-provider"}}
+	fixtureJSON(t, filepath.Join(home, "openshell.json"), c)
+	old := Task{OpenShell: &modelSandbox{Config: c}}
+	p := Paddock{Binary: binary}
+	if err := p.CheckCountLauncher(testContext, old); err != nil {
+		t.Fatal("default investigation launcher did not resolve pinned runtime", err)
+	}
+	fixtureJSON(t, filepath.Join(home, "launchers.json"), map[string]any{"investigation": map[string]any{"runtime": "openshell", "read_only": false}})
+	if p.CheckCountLauncher(testContext, old) == nil {
+		t.Fatal("accepted a writable launcher under the investigation name")
+	}
+}

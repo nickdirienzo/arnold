@@ -38,7 +38,9 @@ func (p *continuityRuntime) RecoveryBase(context.Context, Task) (string, string,
 func (p *continuityRuntime) CheckRecoveryOwners(context.Context, Task, string, ...*Store) error {
 	return p.ownersErr
 }
-func (p *continuityRuntime) CheckRecoveryLauncher(context.Context, Task) error { return p.launcherErr }
+func (p *continuityRuntime) CheckRecoveryLauncher(context.Context, Task) error {
+	return p.launcherErr
+}
 func (p *continuityRuntime) Run(ctx context.Context, o RunOptions) (Task, error) {
 	p.launches = append(p.launches, o)
 	if p.successor == "" {
@@ -419,11 +421,11 @@ func TestReadOnlyContinuityPreservesPinnedBaseAndGuard(t *testing.T) {
 	sb.ID = "new"
 	sb.Image = "sha256:" + strings.Repeat("b", 64)
 	prepared := &Prepared{Agent: f.a.Config.AgentName(), Identity: old.Provenance.Identity, Profile: old.Provenance.Launcher}
-	if !compatibleSuccessor(old, next, prepared, old.BaseCommit) {
+	if !verifiedSuccessor(old, next, prepared, old.BaseCommit, false) {
 		t.Fatal("rejected per-task read-only image derived from same base")
 	}
 	next.OpenShell.Config.Policy = "changed"
-	if compatibleSuccessor(old, next, prepared, old.BaseCommit) {
+	if verifiedSuccessor(old, next, prepared, old.BaseCommit, false) {
 		t.Fatal("accepted changed sandbox policy")
 	}
 }

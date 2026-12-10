@@ -269,7 +269,8 @@ func (s *Store) independentOwner(ctx context.Context, item recoveryOwner, old Ta
  AND (EXISTS(SELECT 1 FROM receipts r JOIN thread_tasks b ON b.key=r.key AND b.task=r.task
  WHERE ? AND r.key=? AND r.task=? AND r.id=? AND r.phase IN ('accepted','done') AND b.actor=? AND b.identity=? AND b.profile=?)
  OR EXISTS(SELECT 1 FROM continuity h JOIN thread_tasks b ON b.key=h.key AND b.task=h.predecessor
- WHERE ? AND h.key=? AND h.predecessor=? AND b.actor=? AND b.identity=? AND b.profile=?
+ WHERE ? AND h.key=? AND h.predecessor=? AND b.actor=? AND b.identity=? AND ?=CASE WHEN
+ json_extract(h.plan,'$.CountOnly')=1 OR EXISTS(SELECT 1 FROM count_continuations WHERE task=h.successor) THEN 'investigation' ELSE b.profile END
  AND (h.successor=? OR (h.successor IS NULL AND json_extract(h.plan,'$.ExternalID')=?
  AND EXISTS(SELECT 1 FROM receipts r WHERE r.id=h.receipt AND r.key=h.key AND r.phase='pending' AND json_extract(r.payload,'$.prepared.target.task')=h.predecessor)))))`,
 		item.ID, key, item.ID, key, item.ID, origin, key, item.ID, v.External, v.Requester, v.Identity, profile, recovery, key, parent, v.Requester, v.Identity, profile, item.ID, v.External).Scan(&proven)
@@ -293,6 +294,21 @@ func (p Paddock) CheckRecoveryOwners(ctx context.Context, t Task, external strin
 	if err != nil {
 		return errors.New("unknown predecessor creation time")
 	}
+	// Only an Arnold reservation can select a narrower launcher for this
+	// predecessor. A registry task that merely names it remains a conflict.
+	expectedLauncher := t.Provenance.Launcher
+	if store != nil {
+		var scoped bool
+		err := store.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM continuity h WHERE h.predecessor=? AND
+		 ((h.successor IS NULL AND json_extract(h.plan,'$.CountOnly')=1 AND json_extract(h.plan,'$.ExternalID')=?)
+		  OR EXISTS(SELECT 1 FROM count_continuations WHERE task=h.successor)))`, t.ID, external).Scan(&scoped)
+		if err != nil {
+			return err
+		}
+		if scoped {
+			expectedLauncher = countLauncher
+		}
+	}
 	found, reserved := false, ""
 	o := t.Provenance
 	for _, item := range *rows {
@@ -307,7 +323,7 @@ func (p Paddock) CheckRecoveryOwners(ctx context.Context, t Task, external strin
 		c := v.Context
 		same := item.Repo == t.Repo || item.OpenShell != nil && t.OpenShell != nil && strings.EqualFold(item.OpenShell.Repository, t.OpenShell.Repository)
 		if c.Predecessor == t.ID || v.External == external {
-			if reserved != "" || !same || v.External != external || c.Predecessor != t.ID || v.Source != "arnold-slack" || v.Requester != o.Requester || v.Caller != o.Caller || v.Identity != o.Identity || v.Launcher != o.Launcher || c.Team != o.Context["team"] || c.Channel != o.Context["channel"] || c.ThreadTS != o.Context["thread_ts"] || c.MessageTS != o.Context["message_ts"] {
+			if reserved != "" || !same || v.External != external || c.Predecessor != t.ID || v.Source != "arnold-slack" || v.Requester != o.Requester || v.Caller != o.Caller || v.Identity != o.Identity || v.Launcher != expectedLauncher || c.Team != o.Context["team"] || c.Channel != o.Context["channel"] || c.ThreadTS != o.Context["thread_ts"] || c.MessageTS != o.Context["message_ts"] {
 				return errors.New("conflicting successor reservation")
 			}
 			reserved = item.ID
@@ -344,15 +360,23 @@ func (p Paddock) CheckRecoveryOwners(ctx context.Context, t Task, external strin
 }
 
 func (p Paddock) CheckRecoveryLauncher(ctx context.Context, t Task) error {
+	return p.checkLauncher(ctx, t, t.Provenance.Launcher, t.Launcher.ReadOnly)
+}
+
+func (p Paddock) CheckCountLauncher(ctx context.Context, old Task) error {
+	return p.checkLauncher(ctx, old, countLauncher, true)
+}
+
+func (p Paddock) checkLauncher(ctx context.Context, t Task, profile string, readOnly bool) error {
 	var launcher struct {
 		Runtime, Model string
 		ReadOnly       bool           `json:"read_only"`
 		OpenShell      *sandboxConfig `json:"openshell"`
 	}
-	if err := p.call(ctx, []string{"launcher", "show", t.Provenance.Launcher, "--json"}, &launcher, 1<<20); err != nil {
+	if err := p.call(ctx, []string{"launcher", "show", profile, "--json"}, &launcher, 1<<20); err != nil {
 		return err
 	}
-	if launcher.Runtime != "openshell" || launcher.ReadOnly != t.Launcher.ReadOnly || launcher.Model != t.Launcher.Model {
+	if launcher.Runtime != "openshell" || launcher.ReadOnly != readOnly || launcher.Model != t.Launcher.Model {
 		return errors.New("launcher changed")
 	}
 	if launcher.OpenShell == nil {
